@@ -465,6 +465,7 @@ fn main() {
             let launcher_for_cmd = launcher_handle;
             let cfg_shared_for_cmd = Rc::clone(&config_for_settings);
             let cmd_tx_for_settings_win = app_cmd_tx_for_settings.clone();
+            let event_tx_for_cmds = event_tx.clone();
             let hotkey_for_cmds = Arc::clone(&hotkey_handle_run);
             cx.spawn(async move |cx| {
                 while let Ok(cmd) = app_cmd_rx.recv_async().await {
@@ -803,6 +804,9 @@ fn main() {
                                     log::warn!("Failed to focus AI Agent '{}' window: {err}", id);
                                 }
                             }
+                        }
+                        AppCommand::QuitApp => {
+                            let _ = event_tx_for_cmds.send(PlatformEvent::Quit);
                         }
                     }
                 }

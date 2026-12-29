@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
-    SharedString, Window, div, prelude::*, px, rgb,
+    SharedString, Window, div, prelude::*, px, relative, rgb,
 };
 use sl_agent_monitor::{
     AgentHookDef, AgentHookStatus, InstallerKind, default_registry_path, inspect_status,
@@ -16,8 +16,9 @@ use sl_agent_monitor::{
     uninstall_agent_hook,
 };
 use sl_core::{AppConfig, TextInputState, ThemeMode};
+use sl_platform_win::autostart::{is_admin_autostart_enabled, set_admin_autostart};
 use sl_platform_win::hotkey::parse_hotkey_spec as parse_main_hotkey_spec;
-use sl_platform_win::launcher::launch_app;
+use sl_platform_win::launcher::{launch_app, relaunch_as_admin};
 use sl_platform_win::window::{begin_window_drag, hide_window};
 use sl_plugin_clipboard::{
     ClipboardConfig, ClipboardHandle, ClipboardLayoutMode, PLUGIN_ID_CLIPBOARD,
@@ -42,7 +43,7 @@ use sl_plugin_screenshot::{
     parse_hotkey_spec as parse_screenshot_hotkey_spec,
 };
 use crate::icons::{IconName, icon};
-use sl_search_file::{FileSearchService, format_file_size};
+use sl_search_file::{FileSearchService, format_file_size, is_elevated};
 use sl_terminal::{ShellKind, TerminalManager};
 
 use crate::launcher_view::AppCommand;
@@ -250,6 +251,7 @@ pub struct SettingsView {
     exe_path: PathBuf,
     registry_path: PathBuf,
     hook_rows: Vec<AgentHookRow>,
+    autostart_enabled: bool,
     feedback: Option<FeedbackBanner>,
 }
 
@@ -299,6 +301,7 @@ impl SettingsView {
             exe_path,
             registry_path: default_registry_path(),
             hook_rows: Vec::new(),
+            autostart_enabled: is_admin_autostart_enabled(),
             feedback: None,
         };
         view.reload_registry(false);
@@ -342,6 +345,44 @@ impl SettingsView {
             self.set_feedback("已在后台启动全盘文件索引重建，完成后将自动刷新明细", false);
         } else {
             self.set_feedback("文件索引正在扫描中，请稍候...", false);
+        }
+        cx.notify();
+    }
+
+    fn handle_restart_as_admin(&mut self, cx: &mut Context<Self>) {
+        match relaunch_as_admin() {
+            Ok(()) => {
+                self.set_feedback("正在以管理员身份重启 SuperLauncher...", false);
+                let _ = self.app_cmd_tx.send(AppCommand::QuitApp);
+            }
+            Err(err) => {
+                self.set_feedback(
+                    format!("以管理员身份重启失败（可能已取消 UAC 授权）: {err}"),
+                    true,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let target = !self.autostart_enabled;
+        match set_admin_autostart(target) {
+            Ok(()) => {
+                self.autostart_enabled = target;
+                if target {
+                    self.set_feedback(
+                        "已开启开机以管理员身份自启动（通过 Windows 任务计划程序生效）",
+                        false,
+                    );
+                } else {
+                    self.set_feedback("已关闭开机自启动", false);
+                }
+            }
+            Err(err) => {
+                self.autostart_enabled = is_admin_autostart_enabled();
+                self.set_feedback(format!("设置开机自启动失败: {err}"), true);
+            }
         }
         cx.notify();
     }
@@ -2028,6 +2069,76 @@ impl SettingsView {
                                     .child(render_theme_seg("theme-seg-system", ThemeMode::System, "跟随系统", cx)),
                             )
                     })
+                    // 0.5. Launch at Startup (Admin) Card
+                    .child({
+                        let enabled = self.autostart_enabled;
+                        let desc = if enabled {
+                            "已通过 Windows 任务计划程序配置开机自动以管理员身份启动（免 UAC 弹窗）"
+                        } else {
+                            "开启后将在登录 Windows 时自动以管理员身份启动，支持 NTFS MFT 秒级全盘索引"
+                        };
+
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme::card_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child("开机自启动"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme::pill_blue_bg())
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::accent_blue())
+                                                    .child("管理员权限"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted())
+                                            .truncate()
+                                            .child(desc),
+                                    ),
+                            )
+                            .child(
+                                render_toggle_switch("general-autostart-toggle", enabled, true)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.handle_toggle_autostart(cx);
+                                        }),
+                                    ),
+                            )
+                    })
                     // 1. Global Hotkeys Hub Card
                     .child(
                         div()
@@ -2251,11 +2362,26 @@ impl SettingsView {
 
     fn render_file_index_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let stats = self.file_search.stats();
+        let elevated = is_elevated();
         let status_label = if stats.indexing { "扫描中..." } else { "就绪" };
-        let duration_label = if stats.last_scan_duration_ms >= 1000 {
-            format!("{:.2} s", stats.last_scan_duration_ms as f64 / 1000.0)
+        let displayed_entries = if stats.indexing && stats.total_entries == 0 {
+            stats
+                .progress
+                .as_ref()
+                .map(|p| p.scanned_entries)
+                .unwrap_or(0)
         } else {
-            format!("{} ms", stats.last_scan_duration_ms)
+            stats.total_entries
+        };
+        let duration_ms = if stats.indexing && stats.last_scan_duration_ms == 0 {
+            stats.progress.as_ref().map(|p| p.elapsed_ms).unwrap_or(0)
+        } else {
+            stats.last_scan_duration_ms
+        };
+        let duration_label = if duration_ms >= 1000 {
+            format!("{:.1} s", duration_ms as f64 / 1000.0)
+        } else {
+            format!("{} ms", duration_ms)
         };
         let mem_label = format_file_size(stats.approx_memory_bytes as u64);
 
@@ -2276,7 +2402,7 @@ impl SettingsView {
                     .text_size(px(12.0))
                     .text_color(theme::text_muted())
                     .child(if stats.indexing {
-                        "正在扫描各盘符与目录..."
+                        "正在扫描各盘符与目录，完成后将展示明细..."
                     } else {
                         "暂无盘符索引明细"
                     }),
@@ -2373,7 +2499,7 @@ impl SettingsView {
             }
         }
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -2430,32 +2556,201 @@ impl SettingsView {
                                 }),
                             ),
                     ),
-            )
-            .child(
+            );
+
+        if !elevated {
+            root = root.child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(8.0))
-                    .child(index_stat_card("索引状态", status_label, !stats.indexing))
-                    .child(index_stat_card("索引引擎", stats.backend.label(), false))
-                    .child(index_stat_card(
-                        "总条目数",
-                        &format!("{}", stats.total_entries),
-                        false,
-                    ))
-                    .child(index_stat_card("上次耗时 / 内存", &format!("{duration_label} · {mem_label}"), false)),
-            )
-            .child(
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme::agent_amber_bg())
+                    .border_1()
+                    .border_color(theme::pill_amber_border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(9.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(icon(IconName::AlertTriangle, 15.0, theme::accent_amber())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::accent_amber())
+                                            .child("当前未以管理员身份启动"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_secondary())
+                                            .child("普通权限仅使用目录遍历（速度较慢且仅覆盖常用目录），以管理员身份重启可启用 NTFS MFT 秒级全盘索引。"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-restart-as-admin")
+                            .flex_shrink_0()
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(theme::agent_amber_pill_bg())
+                            .border_1()
+                            .border_color(theme::agent_amber_border())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::agent_amber_hover_bg()))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::accent_amber())
+                            .child("以管理员身份重启")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.handle_restart_as_admin(cx);
+                                }),
+                            ),
+                    ),
+            );
+        }
+
+        root = root.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(index_stat_card("索引状态", status_label, !stats.indexing))
+                .child(index_stat_card("索引引擎", stats.backend.label(), false))
+                .child(index_stat_card(
+                    "总条目数",
+                    &format!("{displayed_entries}"),
+                    false,
+                ))
+                .child(index_stat_card(
+                    "上次耗时 / 内存",
+                    &format!("{duration_label} · {mem_label}"),
+                    false,
+                )),
+        );
+
+        if stats.indexing {
+            let progress = stats.progress.clone().unwrap_or_default();
+            let ratio = if progress.total_targets > 0 {
+                (progress.completed_targets as f32 / progress.total_targets as f32).clamp(0.05, 1.0)
+            } else {
+                0.08
+            };
+            let pct = if progress.total_targets > 0 {
+                ((progress.completed_targets * 100) / progress.total_targets).min(100)
+            } else {
+                0
+            };
+            let target_text = if progress.current_target.is_empty() {
+                "正在准备扫描...".to_string()
+            } else {
+                format!("当前: {}", progress.current_target)
+            };
+            let elapsed_text = if progress.elapsed_ms >= 1000 {
+                format!("{:.1} s", progress.elapsed_ms as f64 / 1000.0)
+            } else {
+                format!("{} ms", progress.elapsed_ms)
+            };
+            let right_meta = if progress.total_targets > 0 {
+                format!(
+                    "{}/{} ({}%) · 已扫描 {} 项 · {}",
+                    progress.completed_targets,
+                    progress.total_targets,
+                    pct,
+                    progress.scanned_entries,
+                    elapsed_text
+                )
+            } else {
+                format!("已扫描 {} 项 · {}", progress.scanned_entries, elapsed_text)
+            };
+
+            root = root.child(
                 div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text_secondary())
-                    .child(SharedString::from(format!(
-                        "各盘符 / 根目录明细 ({})",
-                        stats.volumes.len()
-                    ))),
-            )
-            .child(list)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::card_bg())
+                    .border_1()
+                    .border_color(theme::border_accent())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(SharedString::from(target_text)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::accent_blue())
+                                    .child(SharedString::from(right_meta)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded(px(999.0))
+                            .bg(theme::keycap_bg())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded(px(999.0))
+                                    .bg(theme::accent_blue()),
+                            ),
+                    ),
+            );
+        }
+
+        root.child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_secondary())
+                .child(SharedString::from(format!(
+                    "各盘符 / 根目录明细 ({})",
+                    stats.volumes.len()
+                ))),
+        )
+        .child(list)
     }
 
     // -----------------------------------------------------------------------

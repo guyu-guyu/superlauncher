@@ -67,6 +67,7 @@ pub enum AppCommand {
         window_title: Option<String>,
         dismiss_after_focus: bool,
     },
+    QuitApp,
 }
 
 /// Unified in-place panel state machine (never spawns a separate window).

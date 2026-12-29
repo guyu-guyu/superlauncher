@@ -6,6 +6,7 @@
 
 pub mod agent_window;
 pub mod apps;
+pub mod autostart;
 pub mod hotkey;
 pub mod icons;
 pub mod launcher;

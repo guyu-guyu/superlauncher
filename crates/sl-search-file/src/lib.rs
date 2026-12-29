@@ -30,7 +30,8 @@ pub use query::{
     SizeFilter, search_arena, search_arena_at, search_arena_cancellable,
 };
 pub use scanner::{
-    IndexBackend, MAX_ENTRIES_PER_VOLUME, VolumeIndexInfo, default_scan_roots, is_elevated,
+    IndexBackend, IndexProgress, MAX_ENTRIES_PER_VOLUME, VolumeIndexInfo, default_scan_roots,
+    is_elevated,
 };
 
 /// Live runtime statistics for the file search index.
@@ -42,6 +43,7 @@ pub struct IndexStats {
     pub backend: IndexBackend,
     pub last_scan_duration_ms: u64,
     pub volumes: Vec<VolumeIndexInfo>,
+    pub progress: Option<IndexProgress>,
 }
 
 /// Asynchronous search request submitted from the UI thread (0ms blocking).
@@ -69,6 +71,7 @@ pub struct FileSearchService {
     backend: Arc<RwLock<IndexBackend>>,
     volumes: Arc<RwLock<Vec<VolumeIndexInfo>>>,
     last_scan_duration_ms: Arc<RwLock<u64>>,
+    progress: Arc<RwLock<Option<IndexProgress>>>,
     extra_roots: Vec<PathBuf>,
     policy: FilterPolicy,
     changed_tx: flume::Sender<()>,
@@ -103,6 +106,7 @@ impl FileSearchService {
             backend: Arc::new(RwLock::new(IndexBackend::JwalkNotify)),
             volumes: Arc::new(RwLock::new(Vec::new())),
             last_scan_duration_ms: Arc::new(RwLock::new(0)),
+            progress: Arc::new(RwLock::new(None)),
             extra_roots,
             policy,
             changed_tx,
@@ -218,11 +222,19 @@ impl FileSearchService {
             .name("sl-file-indexer".into())
             .spawn(move || {
                 let started = Instant::now();
+                let report_progress = |p: IndexProgress| {
+                    if let Ok(mut slot) = svc.progress.write() {
+                        *slot = Some(p);
+                    }
+                    let _ = svc.changed_tx.try_send(());
+                };
 
                 // Track A: Concurrent multi-volume NTFS MFT scan (1 MiB buffer) when elevated
-                if let Some((mft_arena, vol_infos)) =
-                    scanner::try_scan_ntfs_mft(&svc.policy, MAX_ENTRIES_PER_VOLUME)
-                {
+                if let Some((mft_arena, vol_infos)) = scanner::try_scan_ntfs_mft_with_progress(
+                    &svc.policy,
+                    MAX_ENTRIES_PER_VOLUME,
+                    Some(&report_progress),
+                ) {
                     let total_ms = started.elapsed().as_millis() as u64;
                     if let Ok(mut guard) = svc.index.write() {
                         *guard = mft_arena;
@@ -235,6 +247,9 @@ impl FileSearchService {
                     }
                     if let Ok(mut d) = svc.last_scan_duration_ms.write() {
                         *d = total_ms;
+                    }
+                    if let Ok(mut slot) = svc.progress.write() {
+                        *slot = None;
                     }
                     svc.indexing.store(false, Ordering::SeqCst);
                     let _ = svc.changed_tx.try_send(());
@@ -255,8 +270,12 @@ impl FileSearchService {
 
                 // Track B: Standard-privilege parallel jwalk + notify watcher
                 let roots = scanner::default_scan_roots(&svc.extra_roots);
-                let (built, vol_infos) =
-                    scanner::scan_roots_jwalk_with_stats(&roots, &svc.policy, 250_000);
+                let (built, vol_infos) = scanner::scan_roots_jwalk_with_progress(
+                    &roots,
+                    &svc.policy,
+                    250_000,
+                    Some(&report_progress),
+                );
                 let total_ms = started.elapsed().as_millis() as u64;
                 if let Ok(mut guard) = svc.index.write() {
                     *guard = built;
@@ -269,6 +288,9 @@ impl FileSearchService {
                 }
                 if let Ok(mut d) = svc.last_scan_duration_ms.write() {
                     *d = total_ms;
+                }
+                if let Ok(mut slot) = svc.progress.write() {
+                    *slot = None;
                 }
                 svc.indexing.store(false, Ordering::SeqCst);
                 let _ = svc.changed_tx.try_send(());
@@ -301,6 +323,7 @@ impl FileSearchService {
             backend: Arc::new(RwLock::new(IndexBackend::JwalkNotify)),
             volumes: Arc::new(RwLock::new(vol_infos)),
             last_scan_duration_ms: Arc::new(RwLock::new(0)),
+            progress: Arc::new(RwLock::new(None)),
             extra_roots: roots.to_vec(),
             policy,
             changed_tx: tx,
@@ -352,6 +375,7 @@ impl FileSearchService {
             .read()
             .map(|d| *d)
             .unwrap_or(0);
+        let progress = self.progress.read().ok().and_then(|p| p.clone());
         IndexStats {
             total_entries,
             approx_memory_bytes,
@@ -359,6 +383,7 @@ impl FileSearchService {
             backend,
             last_scan_duration_ms,
             volumes,
+            progress,
         }
     }
 

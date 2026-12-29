@@ -53,6 +53,19 @@ pub struct VolumeIndexInfo {
     pub status: String,
 }
 
+/// Live progress snapshot reported while indexing is running.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexProgress {
+    pub total_targets: usize,
+    pub completed_targets: usize,
+    pub current_target: String,
+    pub scanned_entries: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Optional callback invoked periodically during scanning with live [`IndexProgress`].
+pub type ProgressCallback<'a> = &'a (dyn Fn(IndexProgress) + Send + Sync);
+
 /// Raw MFT record extracted from `FSCTL_ENUM_USN_DATA` prior to topological parent resolution.
 #[derive(Debug, Clone)]
 pub struct RawMftEntry {
@@ -227,14 +240,53 @@ pub fn scan_roots_jwalk_with_stats(
     policy: &FilterPolicy,
     max_entries_per_root: usize,
 ) -> (ArenaIndex, Vec<VolumeIndexInfo>) {
+    scan_roots_jwalk_with_progress(roots, policy, max_entries_per_root, None)
+}
+
+/// Same as [`scan_roots_jwalk_with_stats`], optionally reporting live [`IndexProgress`]
+/// without altering scanning behavior.
+pub fn scan_roots_jwalk_with_progress(
+    roots: &[PathBuf],
+    policy: &FilterPolicy,
+    max_entries_per_root: usize,
+    on_progress: Option<ProgressCallback<'_>>,
+) -> (ArenaIndex, Vec<VolumeIndexInfo>) {
     let mut arena = ArenaIndex::with_capacity(16_384);
     let mut volume_infos = Vec::with_capacity(roots.len());
+    let total_started = Instant::now();
+    let total_targets = roots.len();
+    let mut last_report = Instant::now();
 
-    for root in roots {
+    if let Some(cb) = on_progress {
+        cb(IndexProgress {
+            total_targets,
+            completed_targets: 0,
+            current_target: roots
+                .first()
+                .map(|r| r.display().to_string())
+                .unwrap_or_default(),
+            scanned_entries: 0,
+            elapsed_ms: 0,
+        });
+    }
+
+    for (root_idx, root) in roots.iter().enumerate() {
+        let root_label = root.display().to_string();
+        if let Some(cb) = on_progress {
+            cb(IndexProgress {
+                total_targets,
+                completed_targets: root_idx,
+                current_target: root_label.clone(),
+                scanned_entries: arena.len(),
+                elapsed_ms: total_started.elapsed().as_millis() as u64,
+            });
+            last_report = Instant::now();
+        }
+
         let started = Instant::now();
         if !root.exists() {
             volume_infos.push(VolumeIndexInfo {
-                root: root.display().to_string(),
+                root: root_label,
                 backend: "目录扫描".into(),
                 entries: 0,
                 duration_ms: 0,
@@ -294,6 +346,19 @@ pub fn scan_roots_jwalk_with_stats(
 
             arena.upsert_path(&path, is_dir, size, modified_secs);
             count += 1;
+
+            if let Some(cb) = on_progress {
+                if count % 1024 == 0 && last_report.elapsed().as_millis() >= 180 {
+                    cb(IndexProgress {
+                        total_targets,
+                        completed_targets: root_idx,
+                        current_target: root_label.clone(),
+                        scanned_entries: arena.len(),
+                        elapsed_ms: total_started.elapsed().as_millis() as u64,
+                    });
+                    last_report = Instant::now();
+                }
+            }
         }
 
         let added = arena.len().saturating_sub(before);
@@ -305,12 +370,23 @@ pub fn scan_roots_jwalk_with_stats(
             elapsed
         );
         volume_infos.push(VolumeIndexInfo {
-            root: root.display().to_string(),
+            root: root_label.clone(),
             backend: "目录扫描".into(),
             entries: added,
             duration_ms: elapsed,
             status: "就绪".into(),
         });
+
+        if let Some(cb) = on_progress {
+            cb(IndexProgress {
+                total_targets,
+                completed_targets: root_idx + 1,
+                current_target: root_label,
+                scanned_entries: arena.len(),
+                elapsed_ms: total_started.elapsed().as_millis() as u64,
+            });
+            last_report = Instant::now();
+        }
     }
 
     (arena, volume_infos)
@@ -432,6 +508,15 @@ pub fn try_scan_ntfs_mft(
     policy: &FilterPolicy,
     max_entries_per_volume: usize,
 ) -> Option<(ArenaIndex, Vec<VolumeIndexInfo>)> {
+    try_scan_ntfs_mft_with_progress(policy, max_entries_per_volume, None)
+}
+
+/// Same as [`try_scan_ntfs_mft`], optionally reporting live [`IndexProgress`].
+pub fn try_scan_ntfs_mft_with_progress(
+    policy: &FilterPolicy,
+    max_entries_per_volume: usize,
+    on_progress: Option<ProgressCallback<'_>>,
+) -> Option<(ArenaIndex, Vec<VolumeIndexInfo>)> {
     if !is_elevated() {
         log::info!("FileSearch: process is not elevated; using standard jwalk+notify backend");
         return None;
@@ -439,12 +524,12 @@ pub fn try_scan_ntfs_mft(
 
     #[cfg(target_os = "windows")]
     {
-        ntfs_mft_impl::scan_all_ntfs_volumes(policy, max_entries_per_volume)
+        ntfs_mft_impl::scan_all_ntfs_volumes(policy, max_entries_per_volume, on_progress)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (policy, max_entries_per_volume);
+        let _ = (policy, max_entries_per_volume, on_progress);
         None
     }
 }
@@ -470,7 +555,9 @@ mod ntfs_mft_impl {
     use crate::arena::ArenaIndex;
     use crate::filter_policy::FilterPolicy;
 
-    use super::{RawMftEntry, VolumeIndexInfo, resolve_mft_volume_entries};
+    use super::{
+        IndexProgress, ProgressCallback, RawMftEntry, VolumeIndexInfo, resolve_mft_volume_entries,
+    };
 
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_REMOVABLE: u32 = 2;
@@ -495,6 +582,7 @@ mod ntfs_mft_impl {
     pub fn scan_all_ntfs_volumes(
         policy: &FilterPolicy,
         max_entries_per_volume: usize,
+        on_progress: Option<ProgressCallback<'_>>,
     ) -> Option<(ArenaIndex, Vec<VolumeIndexInfo>)> {
         let mask = unsafe { GetLogicalDrives() };
         if mask == 0 {
@@ -553,16 +641,61 @@ mod ntfs_mft_impl {
         }
 
         // Scan ALL fixed/removable NTFS volumes CONCURRENTLY across threads (zero lock contention)
+        let total_started = Instant::now();
+        let total_targets = ntfs_letters.len();
+        let completed_targets = std::sync::atomic::AtomicUsize::new(0);
+        let scanned_entries = std::sync::atomic::AtomicUsize::new(0);
+
+        if let Some(cb) = on_progress {
+            let drives_label = ntfs_letters
+                .iter()
+                .map(|c| format!("{c}:\\"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            cb(IndexProgress {
+                total_targets,
+                completed_targets: 0,
+                current_target: if drives_label.is_empty() {
+                    "正在检测 NTFS 卷...".into()
+                } else {
+                    format!("并发扫描 {drives_label}")
+                },
+                scanned_entries: 0,
+                elapsed_ms: 0,
+            });
+        }
+
         let parallel_results: Vec<(Option<ArenaIndex>, VolumeIndexInfo)> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(ntfs_letters.len());
+            let completed_ref = &completed_targets;
+            let scanned_ref = &scanned_entries;
             for letter in ntfs_letters {
                 handles.push(s.spawn(move || {
                     let root_label = format!("{letter}:\\");
                     let started = Instant::now();
-                    match scan_single_volume_isolated(letter, policy, max_entries_per_volume) {
+                    match scan_single_volume_isolated(
+                        letter,
+                        policy,
+                        max_entries_per_volume,
+                        scanned_ref,
+                        completed_ref,
+                        total_targets,
+                        total_started,
+                        on_progress,
+                    ) {
                         Ok((vol_arena, mft_ms, resolve_ms)) => {
                             let added = vol_arena.len();
                             let total_ms = started.elapsed().as_millis() as u64;
+                            let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            if let Some(cb) = on_progress {
+                                cb(IndexProgress {
+                                    total_targets,
+                                    completed_targets: done,
+                                    current_target: format!("已完成 {root_label}"),
+                                    scanned_entries: scanned_ref.load(std::sync::atomic::Ordering::Relaxed),
+                                    elapsed_ms: total_started.elapsed().as_millis() as u64,
+                                });
+                            }
                             log::info!(
                                 "FileSearch MFT: indexed {} -> {} entries (mft={}ms, resolve={}ms, total={}ms)",
                                 root_label,
@@ -584,6 +717,16 @@ mod ntfs_mft_impl {
                         }
                         Err(reason) => {
                             let elapsed = started.elapsed().as_millis() as u64;
+                            let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            if let Some(cb) = on_progress {
+                                cb(IndexProgress {
+                                    total_targets,
+                                    completed_targets: done,
+                                    current_target: format!("跳过 {root_label}"),
+                                    scanned_entries: scanned_ref.load(std::sync::atomic::Ordering::Relaxed),
+                                    elapsed_ms: total_started.elapsed().as_millis() as u64,
+                                });
+                            }
                             log::warn!(
                                 "FileSearch MFT: failed {} in {} ms: {}",
                                 root_label,
@@ -662,6 +805,11 @@ mod ntfs_mft_impl {
         letter: char,
         policy: &FilterPolicy,
         max_entries_per_volume: usize,
+        scanned_entries: &std::sync::atomic::AtomicUsize,
+        completed_targets: &std::sync::atomic::AtomicUsize,
+        total_targets: usize,
+        total_started: Instant,
+        on_progress: Option<ProgressCallback<'_>>,
     ) -> Result<(ArenaIndex, u64, u64), String> {
         let mft_started = Instant::now();
         let vol_path = HSTRING::from(format!("\\\\.\\{letter}:"));
@@ -715,6 +863,8 @@ mod ntfs_mft_impl {
         // 1 MiB kernel buffer dramatically reduces DeviceIoControl syscall overhead (16x vs 64 KiB)
         let mut buffer = vec![0u8; 1024 * 1024];
         let mut raw_entries: Vec<RawMftEntry> = Vec::with_capacity(131_072);
+        let mut last_report = Instant::now();
+        let mut unreported_count = 0usize;
 
         while raw_entries.len() < max_entries_per_volume {
             let mut returned = 0u32;
@@ -735,6 +885,7 @@ mod ntfs_mft_impl {
                 break;
             }
 
+            let before_batch = raw_entries.len();
             let next_ref = u64::from_le_bytes(buffer[0..8].try_into().unwrap_or([0; 8]));
             let mut offset = 8usize;
             while offset + size_of::<UsnRecordV2Header>() <= returned as usize {
@@ -775,7 +926,28 @@ mod ntfs_mft_impl {
                 }
                 offset += hdr.record_length as usize;
             }
+            unreported_count += raw_entries.len().saturating_sub(before_batch);
+            if let Some(cb) = on_progress {
+                if unreported_count > 0 && last_report.elapsed().as_millis() >= 180 {
+                    let total_scanned = scanned_entries
+                        .fetch_add(unreported_count, std::sync::atomic::Ordering::Relaxed)
+                        + unreported_count;
+                    unreported_count = 0;
+                    cb(IndexProgress {
+                        total_targets,
+                        completed_targets: completed_targets
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        current_target: format!("正在读取 {letter}:\\ MFT..."),
+                        scanned_entries: total_scanned,
+                        elapsed_ms: total_started.elapsed().as_millis() as u64,
+                    });
+                    last_report = Instant::now();
+                }
+            }
             enum_data.StartFileReferenceNumber = next_ref;
+        }
+        if unreported_count > 0 {
+            scanned_entries.fetch_add(unreported_count, std::sync::atomic::Ordering::Relaxed);
         }
 
         unsafe {
