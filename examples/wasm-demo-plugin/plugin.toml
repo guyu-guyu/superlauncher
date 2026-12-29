@@ -1,0 +1,14 @@
+[plugin]
+id = "example.uuid-tools"
+name = "UUID 工具箱 (Rust 示例)"
+version = "0.1.0"
+description = "使用纯 Rust 编译至 wasm32-unknown-unknown 的 SuperLauncher ABI v1 示例插件。"
+entry = "plugin.wasm"
+
+[[triggers]]
+keyword = "uuid"
+description = "生成随机 UUID 并复制到剪贴板"
+
+[[triggers]]
+keyword = "demo"
+description = "体验第三方 WASM 插件"

@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sl-protocol",
+    "crates/sl-platform-win",
+    "crates/sl-core",
+    "crates/sl-search-file",
+    "crates/sl-terminal",
+    "crates/sl-agent-monitor",
+    "crates/sl-plugin-host",
+    "crates/sl-plugin-keymap",
+    "crates/sl-plugin-ontop",
+    "crates/sl-plugin-clipboard",
+    "crates/sl-plugin-screenshot",
+    "crates/sl-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+flume = "0.11"
+log = "0.4"
+nucleo-matcher = "0.3.1"
+pinyin = "0.11.0"
+directories = "6.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
+tray-icon = "0.29.0"
+windows = "0.62"
+windows-core = "0.62"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+portable-pty = "0.9.0"
+alacritty_terminal = "0.26.0"
+jwalk = "0.8"
+notify = "7.0"
+calamine = "0.41"
+memchr = "2"
+arc-swap = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+lz4_flex = "0.11"
+sha2 = "0.10"
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate", "stable", "auto-dispatch"] }
+
+sl-protocol = { path = "crates/sl-protocol" }
+sl-platform-win = { path = "crates/sl-platform-win" }
+sl-core = { path = "crates/sl-core" }
+sl-search-file = { path = "crates/sl-search-file" }
+sl-terminal = { path = "crates/sl-terminal" }
+sl-agent-monitor = { path = "crates/sl-agent-monitor" }
+sl-plugin-host = { path = "crates/sl-plugin-host" }
+sl-plugin-keymap = { path = "crates/sl-plugin-keymap" }
+sl-plugin-ontop = { path = "crates/sl-plugin-ontop" }
+sl-plugin-clipboard = { path = "crates/sl-plugin-clipboard" }
+sl-plugin-screenshot = { path = "crates/sl-plugin-screenshot" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "z"

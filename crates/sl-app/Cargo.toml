@@ -1,0 +1,37 @@
+[package]
+name = "sl-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "superlauncher"
+path = "src/main.rs"
+
+[features]
+default = ["dev-logging"]
+dev-logging = []
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+flume.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+log.workspace = true
+raw-window-handle.workspace = true
+serde_json.workspace = true
+sl-agent-monitor.workspace = true
+sl-core.workspace = true
+sl-platform-win.workspace = true
+sl-plugin-host.workspace = true
+sl-plugin-keymap.workspace = true
+sl-plugin-ontop.workspace = true
+sl-plugin-clipboard.workspace = true
+sl-plugin-screenshot.workspace = true
+sl-protocol.workspace = true
+sl-search-file.workspace = true
+sl-terminal.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = ["Win32_System_SystemInformation"] }

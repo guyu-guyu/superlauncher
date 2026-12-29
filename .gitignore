@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Design prototypes (excluded from source repo)
+*.fig
+*.jam
+*.deck
+docs/prototype-preview.png
+
+# Logs & temporary files
+*.log
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db
