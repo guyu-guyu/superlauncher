@@ -5186,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "sl-agent-monitor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -5202,7 +5202,7 @@ dependencies = [
 
 [[package]]
 name = "sl-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -5228,7 +5228,7 @@ dependencies = [
 
 [[package]]
 name = "sl-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -5242,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "sl-platform-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "flume 0.11.1",
@@ -5256,7 +5256,7 @@ dependencies = [
 
 [[package]]
 name = "sl-plugin-clipboard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -5277,7 +5277,7 @@ dependencies = [
 
 [[package]]
 name = "sl-plugin-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -5291,7 +5291,7 @@ dependencies = [
 
 [[package]]
 name = "sl-plugin-keymap"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5305,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "sl-plugin-ontop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "log",
@@ -5318,7 +5318,7 @@ dependencies = [
 
 [[package]]
 name = "sl-plugin-screenshot"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -5333,7 +5333,7 @@ dependencies = [
 
 [[package]]
 name = "sl-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -5342,7 +5342,7 @@ dependencies = [
 
 [[package]]
 name = "sl-search-file"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "calamine",
  "directories",
@@ -5359,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "sl-terminal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

@@ -190,8 +190,8 @@ fn main() {
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: false,
+            show: false,
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: false,
@@ -215,7 +215,7 @@ fn main() {
                 apply_window_theme(raw, theme::is_dark_mode());
             }
 
-            let view = cx.new(|cx| {
+            cx.new(|cx| {
                 LauncherView::new(
                     config,
                     config_path_for_launcher,
@@ -231,13 +231,8 @@ fn main() {
                     window,
                     cx,
                 )
-            });
-            let focus = view.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
-            view
+            })
         });
-
-        cx.activate(true);
 
         let terminal_window_slot: Rc<RefCell<Option<WindowHandle<TerminalView>>>> =
             Rc::new(RefCell::new(None));
@@ -283,13 +278,8 @@ fn main() {
                 }
             };
 
-            // Bring window to foreground outside any `App` borrow to prevent WndProc re-entry.
-            if let Ok(Some(hwnd)) = launcher_handle.read_with(cx, |view, _| view.hwnd()) {
-                show_and_focus_window(hwnd);
-                let _ = launcher_handle.update(cx, |view, window, cx| {
-                    view.focus_input(window, cx);
-                });
-            }
+            // Start silently in the background (tray-only); user summons via hotkey or tray icon.
+            dev_log!("SuperLauncher started silently in background");
 
             // Spawn Task 2: Bridge ConPTY TerminalEvent updates to UI with zero wasted redraws
             let term_rx = term_for_events.event_receiver();

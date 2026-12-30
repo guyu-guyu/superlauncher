@@ -107,6 +107,9 @@ pub struct LauncherView {
     selected_index: usize,
     /// Navigation index in Shell command mode: `0` = permanent "进入终端面板", `1..` = recent commands.
     shell_nav_index: usize,
+    /// Original user-typed shell input preserved while navigating history with Up/Down
+    /// so the history filter stays stable while `shell_input` mirrors the selected item.
+    shell_filter_query: Option<String>,
 
     // In-place File Search state (Artboard 06)
     file_query: TextInputState,
@@ -197,6 +200,7 @@ impl LauncherView {
             active_section: ActiveSection::Primary,
             selected_index: 0,
             shell_nav_index: 0,
+            shell_filter_query: None,
             file_query: TextInputState::new(),
             file_scope_dir: None,
             file_results: Vec::new(),
@@ -216,7 +220,7 @@ impl LauncherView {
             copied_output_id: None,
             status_toast: None,
             hwnd,
-            visible: Arc::new(AtomicBool::new(true)),
+            visible: Arc::new(AtomicBool::new(false)),
             hide_generation: Arc::new(AtomicU64::new(0)),
             last_shown_at: Instant::now(),
         };
@@ -282,6 +286,7 @@ impl LauncherView {
         self.query.clear();
         self.shell_input.set_text(initial_query);
         self.shell_nav_index = 0;
+        self.shell_filter_query = None;
         self.status_toast = None;
         self.refresh_search();
         self.sync_window_height(window);
@@ -321,6 +326,7 @@ impl LauncherView {
         self.query.clear();
         self.shell_input.clear();
         self.shell_nav_index = 0;
+        self.shell_filter_query = None;
         self.file_query.clear();
         self.file_scope_dir = None;
         self.file_results.clear();
@@ -752,6 +758,7 @@ impl LauncherView {
         self.active_section = ActiveSection::Primary;
         self.selected_index = 0;
         self.shell_nav_index = 0;
+        self.shell_filter_query = None;
         self.session_pinned_completed_ids.clear();
         self.expanded_output_id = None;
         self.copied_output_id = None;
@@ -798,8 +805,16 @@ impl LauncherView {
     }
 
     fn shell_history_items(&self, parsed: &ParsedShellQuery) -> Vec<ShellHistoryEntry> {
+        let filter_parsed = self
+            .shell_filter_query
+            .as_deref()
+            .map(|raw| parse_shell_body(raw, self.terminal_mgr.default_shell()));
+        let query = filter_parsed
+            .as_ref()
+            .map(|p| p.command.as_str())
+            .unwrap_or(parsed.command.as_str());
         self.terminal_mgr
-            .recent_history(&parsed.command, MAX_VISIBLE_RECENT_COMMANDS)
+            .recent_history(query, MAX_VISIBLE_RECENT_COMMANDS)
     }
 
     fn toggle_inline_output(
@@ -865,6 +880,7 @@ impl LauncherView {
                 self.query.clear();
                 self.shell_input.clear();
                 self.shell_nav_index = 0;
+                self.shell_filter_query = None;
                 self.expanded_output_id = None;
                 self.copied_output_id = None;
                 self.status_toast = None;
@@ -1066,7 +1082,7 @@ impl LauncherView {
             h += 36.0;
         }
 
-        h.clamp(168.0, 620.0)
+        h.clamp(168.0, 660.0)
     }
 
     fn compute_desired_size(&self) -> (f32, f32) {
@@ -1114,6 +1130,8 @@ impl LauncherView {
                 }
             }
             PanelMode::Shell => {
+                self.shell_filter_query = None;
+                self.shell_nav_index = 0;
                 self.refresh_search();
                 self.sync_window_height(window);
                 cx.notify();
@@ -1456,6 +1474,7 @@ impl LauncherView {
                     } else if !self.shell_input.is_empty() {
                         self.shell_input.clear();
                         self.shell_nav_index = 0;
+                        self.shell_filter_query = None;
                         self.refresh_search();
                         self.sync_window_height(window);
                         cx.notify();
@@ -1495,14 +1514,31 @@ impl LauncherView {
                 "up" => {
                     if self.shell_nav_index > 0 {
                         self.shell_nav_index -= 1;
+                        if self.shell_nav_index == 0 {
+                            if let Some(orig) = self.shell_filter_query.take() {
+                                self.shell_input.set_text(orig);
+                            }
+                        } else {
+                            let hist = self.shell_history_items(&parsed);
+                            if let Some(entry) = hist.get(self.shell_nav_index - 1) {
+                                self.shell_input.set_text(entry.command.clone());
+                            }
+                        }
                         cx.notify();
                     }
                     return;
                 }
                 "down" => {
-                    let total_nav = 1 + self.shell_history_items(&parsed).len();
+                    let hist = self.shell_history_items(&parsed);
+                    let total_nav = 1 + hist.len();
                     if self.shell_nav_index + 1 < total_nav {
+                        if self.shell_filter_query.is_none() {
+                            self.shell_filter_query = Some(self.shell_input.as_str().to_string());
+                        }
                         self.shell_nav_index += 1;
+                        if let Some(entry) = hist.get(self.shell_nav_index - 1) {
+                            self.shell_input.set_text(entry.command.clone());
+                        }
                         cx.notify();
                     }
                     return;
@@ -1533,6 +1569,8 @@ impl LauncherView {
                 }
                 "backspace" => {
                     if self.shell_input.backspace() {
+                        self.shell_filter_query = None;
+                        self.shell_nav_index = 0;
                         self.refresh_search();
                         self.sync_window_height(window);
                         cx.notify();
@@ -1543,6 +1581,8 @@ impl LauncherView {
                 }
                 "delete" => {
                     if self.shell_input.delete_forward() {
+                        self.shell_filter_query = None;
+                        self.shell_nav_index = 0;
                         self.refresh_search();
                         self.sync_window_height(window);
                         cx.notify();
@@ -1553,6 +1593,8 @@ impl LauncherView {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let single_line = text.replace(['\r', '\n'], " ");
                         self.shell_input.insert_str(single_line.trim());
+                        self.shell_filter_query = None;
+                        self.shell_nav_index = 0;
                         self.refresh_search();
                         self.sync_window_height(window);
                         cx.notify();
@@ -1593,25 +1635,13 @@ impl LauncherView {
                 return;
             }
             "left" => {
-                if !self.query.is_empty() {
-                    if self.query.move_left() {
-                        cx.notify();
-                    }
-                } else {
-                    self.move_selection(-1, 0);
-                    cx.notify();
-                }
+                self.move_selection(-1, 0);
+                cx.notify();
                 return;
             }
             "right" => {
-                if !self.query.is_empty() {
-                    if self.query.move_right() {
-                        cx.notify();
-                    }
-                } else {
-                    self.move_selection(1, 0);
-                    cx.notify();
-                }
+                self.move_selection(1, 0);
+                cx.notify();
                 return;
             }
             "home" => {
@@ -1703,6 +1733,7 @@ impl LauncherView {
             .flex_row()
             .items_center()
             .justify_between()
+            .flex_shrink_0()
             .h(px(62.0))
             .px(px(20.0))
             .border_b_1()
@@ -2943,7 +2974,8 @@ impl LauncherView {
                 div()
                     .mt(px(7.0))
                     .w_full()
-                    .overflow_hidden()
+                    .min_w_0()
+                    .truncate()
                     .text_center()
                     .text_size(px(11.5))
                     .text_color(if is_selected {
@@ -2951,7 +2983,7 @@ impl LauncherView {
                     } else {
                         theme::text_secondary()
                     })
-                    .child(SharedString::from(truncate_label(&item.title, 9))),
+                    .child(SharedString::from(item.title.clone())),
             )
     }
 
@@ -3517,7 +3549,7 @@ impl Render for LauncherView {
         let primary_slice = &self.search_output.primary[..primary_count];
         let total_apps = self.search_output.total_apps;
 
-        let mut root = div()
+        let root = div()
             .id("superlauncher-root")
             .key_context("Launcher")
             .track_focus(&self.focus_handle)
@@ -3530,8 +3562,16 @@ impl Render for LauncherView {
             .text_color(theme::text_primary())
             .child(self.render_search_header(cx));
 
+        let mut content = div()
+            .id("launcher-body-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+
         if let Some(parsed) = shell_query {
-            root = root.child(self.render_shell_mode_body(&parsed, cx));
+            content = content.child(self.render_shell_mode_body(&parsed, cx));
         } else if is_empty_query {
             let expand_label = if self.expanded_recent {
                 "收起".to_string()
@@ -3539,7 +3579,7 @@ impl Render for LauncherView {
                 format!("展开 ({total_apps})")
             };
 
-            root = root.child(
+            content = content.child(
                 div()
                     .flex()
                     .flex_col()
@@ -3597,7 +3637,7 @@ impl Render for LauncherView {
 
             // Custom Widget Slot beneath grid (collapsed to 0px when empty)
             if let Some(slot) = self.render_widget_slot(cx) {
-                root = root.child(slot);
+                content = content.child(slot);
             }
         } else {
             let mut body = div()
@@ -3646,15 +3686,15 @@ impl Render for LauncherView {
                 );
             }
 
-            root = root.child(body);
+            content = content.child(body);
 
             if let Some(slot) = self.render_widget_slot(cx) {
-                root = root.child(slot);
+                content = content.child(slot);
             }
         }
 
         if let Some(msg) = &self.status_toast {
-            root = root.child(
+            content = content.child(
                 div()
                     .mx(px(16.0))
                     .mb(px(12.0))
@@ -3670,6 +3710,6 @@ impl Render for LauncherView {
             );
         }
 
-        root
+        root.child(content)
     }
 }

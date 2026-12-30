@@ -2967,14 +2967,8 @@ impl SettingsView {
                     }
                     capsule_content = capsule_content.child(
                         div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(3.5))
-                            .bg(theme::pill_blue_bg())
-                            .border_1()
-                            .border_color(theme::border_accent())
                             .font_family("Consolas")
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::accent_blue())
                             .child(SharedString::from(label.clone())),
@@ -3001,14 +2995,8 @@ impl SettingsView {
                 }
                 capsule_content = capsule_content.child(
                     div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(3.5))
-                        .bg(theme::keycap_bg())
-                        .border_1()
-                        .border_color(theme::border_subtle())
                         .font_family("Consolas")
-                        .text_size(px(10.5))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
                         .child(SharedString::from(label.clone())),
@@ -6745,6 +6733,7 @@ impl SettingsView {
             )
     }
 
+    #[allow(dead_code)]
     fn render_feedback_bar(&self) -> impl IntoElement {
         if let Some(fb) = &self.feedback {
             div()
@@ -7609,8 +7598,7 @@ impl Render for SettingsView {
                             .min_h_0()
                             .p(px(16.0))
                             .gap(px(10.0))
-                            .child(right_content)
-                            .child(self.render_feedback_bar()),
+                            .child(right_content),
                     ),
             )
             .when_some(modal_overlay, |el, overlay| el.child(overlay))
@@ -7689,7 +7677,10 @@ fn render_toggle_switch(
             div()
                 .size(px(14.0))
                 .rounded_full()
-                .bg(theme::text_primary()),
+                .bg(rgb(0xFFFFFF))
+                .when(!checked, |el| {
+                    el.border_1().border_color(gpui::rgba(0x00000018))
+                }),
         )
 }
 
