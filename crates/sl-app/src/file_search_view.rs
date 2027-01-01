@@ -426,6 +426,13 @@ pub fn render_file_list(
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_file_index(idx, cx);
+                    this.open_file_action_menu(cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1152,9 +1159,188 @@ fn render_metadata_preview(
     div().flex().flex_col().flex_1().child(card).into_any_element()
 }
 
+/// Render the contextual action panel opened via Right Arrow (`→`) or Right-Click
+/// on a file/folder result in File Search mode.
+pub fn render_file_action_menu(
+    item: &FileSearchResult,
+    selected_action: usize,
+    preview_open: bool,
+    cx: &mut Context<LauncherView>,
+) -> AnyElement {
+    let actions: [(IconName, &'static str, &'static str); 2] = [
+        (IconName::FolderOpen, "打开文件所在位置", "Ctrl+↵"),
+        (IconName::Copy, "复制文件路径", ""),
+    ];
+
+    let mut menu_card = div()
+        .id("file-action-menu-card")
+        .absolute()
+        .top(px(16.0))
+        .when(preview_open, |el| el.left(px(LEFT_LIST_WIDTH - 8.0)))
+        .when(!preview_open, |el| el.right(px(16.0)))
+        .w(px(244.0))
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(theme::panel_bg())
+        .border_1()
+        .border_color(theme::border_accent())
+        .p(px(8.0))
+        .gap(px(4.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(6.0))
+                .pb(px(6.0))
+                .mb(px(2.0))
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .child(render_file_type_icon(item.kind))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(SharedString::from(item.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::text_muted())
+                                .child("文件操作"),
+                        ),
+                ),
+        );
+
+    for (idx, (ic, label, shortcut)) in actions.iter().enumerate() {
+        let is_selected = idx == selected_action;
+        menu_card = menu_card.child(
+            div()
+                .id(("file-action-row", idx))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(if is_selected {
+                    theme::selected_card_bg()
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme::border_accent()
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .hover(|s| s.bg(theme::hover_bg()))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.execute_file_action(idx, window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(
+                            *ic,
+                            14.0,
+                            if is_selected {
+                                theme::accent_blue()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(theme::text_primary())
+                                .child(*label),
+                        ),
+                )
+                .when(!shortcut.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme::text_muted())
+                            .child(*shortcut),
+                    )
+                }),
+        );
+    }
+
+    menu_card = menu_card.child(
+        div()
+            .pt(px(5.0))
+            .mt(px(2.0))
+            .px(px(6.0))
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .text_size(px(10.5))
+            .text_color(theme::text_muted())
+            .child("↑↓ 选择 · ↵ 执行 · ←/Esc 关闭"),
+    );
+
+    div()
+        .id("file-action-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000018))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_file_action_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.close_file_action_menu(cx);
+            }),
+        )
+        .child(menu_card)
+        .into_any_element()
+}
+
 /// Render the bottom full-keyboard action bar matching Artboard 06.
 pub fn render_file_search_footer(
     _preview_open: bool,
+    toast: Option<&str>,
     cx: &mut Context<LauncherView>,
 ) -> AnyElement {
     div()
@@ -1175,8 +1361,9 @@ pub fn render_file_search_footer(
                 .gap(px(12.0))
                 .child(hint_pair("↑↓", "选择"))
                 .child(hint_pair("↵", "打开"))
+                .child(hint_pair("→/右键", "操作"))
                 .child(hint_pair("Tab", "锁定目录"))
-                .child(hint_pair("Ctrl+↵", "在资源管理器中显示"))
+                .child(hint_pair("Ctrl+↵", "资源管理器"))
                 .child(
                     div()
                         .id("footer-toggle-preview")
@@ -1197,6 +1384,20 @@ pub fn render_file_search_footer(
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
+                .when_some(toast, |el, msg| {
+                    el.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(theme::pill_emerald_bg())
+                            .border_1()
+                            .border_color(theme::pill_emerald_border())
+                            .text_size(px(11.0))
+                            .text_color(theme::accent_emerald())
+                            .child(SharedString::from(msg.to_string())),
+                    )
+                })
                 .child(
                     div()
                         .text_size(px(11.0))

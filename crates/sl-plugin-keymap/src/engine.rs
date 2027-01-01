@@ -108,6 +108,16 @@ pub struct KeymapEngineState {
     rshift: bool,
     lwin: bool,
     rwin: bool,
+    /// Modifiers for which we synthetically injected `KEYEVENTF_KEYUP` during a combo
+    /// remap while the user may still be physically holding the key.
+    lifted_lctrl: bool,
+    lifted_rctrl: bool,
+    lifted_lalt: bool,
+    lifted_ralt: bool,
+    lifted_lshift: bool,
+    lifted_rshift: bool,
+    lifted_lwin: bool,
+    lifted_rwin: bool,
     active_remaps: HashMap<u16, ActiveRemap>,
 }
 
@@ -118,6 +128,32 @@ impl KeymapEngineState {
 
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Reconcile internally tracked physical modifiers against OS async key state.
+    ///
+    /// When Windows switches to the secure desktop (e.g. `Win + L` lock screen,
+    /// `Ctrl + Alt + Del`, UAC) or focuses an elevated window (UIPI), `WH_KEYBOARD_LL`
+    /// never receives the modifier's `KEYUP`. Any tracked modifier that we did NOT
+    /// synthetically lift ourselves and that the OS now reports as up is stale and
+    /// must be cleared so subsequent combo rules (such as `Alt + H -> Left`) still match.
+    pub fn reconcile_modifiers<F>(&mut self, is_os_key_down: F)
+    where
+        F: Fn(u16) -> bool,
+    {
+        let check = |held: &mut bool, lifted: bool, vk: u16| {
+            if *held && !lifted && !is_os_key_down(vk) {
+                *held = false;
+            }
+        };
+        check(&mut self.lctrl, self.lifted_lctrl, VK_LCONTROL);
+        check(&mut self.rctrl, self.lifted_rctrl, VK_RCONTROL);
+        check(&mut self.lalt, self.lifted_lalt, VK_LMENU);
+        check(&mut self.ralt, self.lifted_ralt, VK_RMENU);
+        check(&mut self.lshift, self.lifted_lshift, VK_LSHIFT);
+        check(&mut self.rshift, self.lifted_rshift, VK_RSHIFT);
+        check(&mut self.lwin, self.lifted_lwin, VK_LWIN);
+        check(&mut self.rwin, self.lifted_rwin, VK_RWIN);
     }
 
     fn any_physical_modifier_held(&self) -> bool {
@@ -134,14 +170,52 @@ impl KeymapEngineState {
     fn update_physical_modifier(&mut self, vk: u16, is_key_up: bool) {
         let down = !is_key_up;
         match vk {
-            VK_LCONTROL => self.lctrl = down,
-            VK_RCONTROL => self.rctrl = down,
-            VK_LMENU => self.lalt = down,
-            VK_RMENU => self.ralt = down,
-            VK_LSHIFT => self.lshift = down,
-            VK_RSHIFT => self.rshift = down,
-            VK_LWIN => self.lwin = down,
-            VK_RWIN => self.rwin = down,
+            VK_LCONTROL => {
+                self.lctrl = down;
+                self.lifted_lctrl = false;
+            }
+            VK_RCONTROL => {
+                self.rctrl = down;
+                self.lifted_rctrl = false;
+            }
+            VK_LMENU => {
+                self.lalt = down;
+                self.lifted_lalt = false;
+            }
+            VK_RMENU => {
+                self.ralt = down;
+                self.lifted_ralt = false;
+            }
+            VK_LSHIFT => {
+                self.lshift = down;
+                self.lifted_lshift = false;
+            }
+            VK_RSHIFT => {
+                self.rshift = down;
+                self.lifted_rshift = false;
+            }
+            VK_LWIN => {
+                self.lwin = down;
+                self.lifted_lwin = false;
+            }
+            VK_RWIN => {
+                self.rwin = down;
+                self.lifted_rwin = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_modifier_lifted(&mut self, vk: u16) {
+        match vk {
+            VK_LCONTROL => self.lifted_lctrl = true,
+            VK_RCONTROL => self.lifted_rctrl = true,
+            VK_LMENU => self.lifted_lalt = true,
+            VK_RMENU => self.lifted_ralt = true,
+            VK_LSHIFT => self.lifted_lshift = true,
+            VK_RSHIFT => self.lifted_rshift = true,
+            VK_LWIN => self.lifted_lwin = true,
+            VK_RWIN => self.lifted_rwin = true,
             _ => {}
         }
     }
@@ -298,6 +372,7 @@ impl KeymapEngineState {
         }
 
         for &m_vk in &suppressed_source_mods {
+            self.mark_modifier_lifted(m_vk);
             events.push(InjectedKey {
                 vk: m_vk,
                 is_key_up: true,

@@ -13,7 +13,9 @@ use gpui::{
 };
 use sl_agent_monitor::{AgentMonitor, unix_now_secs};
 use sl_core::{AppConfig, SearchEngine, SearchOutput, TextInputState, UsageStore, WidgetStore};
-use sl_platform_win::launcher::{launch_app, open_file, reveal_in_explorer};
+use sl_platform_win::launcher::{
+    allow_any_foreground, launch_app, open_file, reveal_in_explorer, try_focus_running_app,
+};
 #[cfg(feature = "dev-logging")]
 use sl_platform_win::memory::current_working_set_mb;
 use sl_platform_win::memory::trim_working_set;
@@ -34,8 +36,8 @@ use sl_terminal::{
 };
 
 use crate::file_search_view::{
-    FILE_SEARCH_HEIGHT, render_file_list, render_file_search_footer, render_file_search_header,
-    render_preview_pane,
+    FILE_SEARCH_HEIGHT, render_file_action_menu, render_file_list, render_file_search_footer,
+    render_file_search_header, render_preview_pane,
 };
 use crate::icons::{IconName, icon};
 use crate::settings_view::{PluginStub, SettingsTab};
@@ -82,6 +84,7 @@ enum PanelMode {
 enum ActiveSection {
     Primary,
     Recommendations,
+    Widgets,
 }
 
 pub struct LauncherView {
@@ -105,6 +108,8 @@ pub struct LauncherView {
     expanded_recent: bool,
     active_section: ActiveSection,
     selected_index: usize,
+    /// Active action button index inside the currently selected custom widget card.
+    widget_action_index: usize,
     /// Navigation index in Shell command mode: `0` = permanent "进入终端面板", `1..` = recent commands.
     shell_nav_index: usize,
     /// Original user-typed shell input preserved while navigating history with Up/Down
@@ -116,6 +121,8 @@ pub struct LauncherView {
     file_scope_dir: Option<PathBuf>,
     file_results: Vec<FileSearchResult>,
     file_selected_index: usize,
+    file_action_menu_open: bool,
+    file_action_selected_index: usize,
     file_list_scroll: ScrollHandle,
     file_search_gen: u64,
     file_preview_open: bool,
@@ -199,12 +206,15 @@ impl LauncherView {
             expanded_recent: false,
             active_section: ActiveSection::Primary,
             selected_index: 0,
+            widget_action_index: 0,
             shell_nav_index: 0,
             shell_filter_query: None,
             file_query: TextInputState::new(),
             file_scope_dir: None,
             file_results: Vec::new(),
             file_selected_index: 0,
+            file_action_menu_open: false,
+            file_action_selected_index: 0,
             file_list_scroll: ScrollHandle::new(),
             file_search_gen: 0,
             file_preview_open: preview_open,
@@ -428,12 +438,57 @@ impl LauncherView {
     pub fn select_file_index(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.file_results.len() {
             self.file_selected_index = idx;
+            self.file_action_menu_open = false;
             self.file_preview_sheet = 0;
             self.file_list_scroll.scroll_to_item(idx);
             if self.file_preview_open {
                 self.trigger_preview_load(cx);
             }
             cx.notify();
+        }
+    }
+
+    pub fn open_file_action_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_results.get(self.file_selected_index).is_some() {
+            self.file_action_menu_open = true;
+            self.file_action_selected_index = 0;
+            cx.notify();
+        }
+    }
+
+    pub fn close_file_action_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_action_menu_open {
+            self.file_action_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn execute_file_action(
+        &mut self,
+        action_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_action_menu_open = false;
+        let Some(item) = self.file_results.get(self.file_selected_index).cloned() else {
+            cx.notify();
+            return;
+        };
+        match action_idx {
+            0 => {
+                // 打开文件所在位置
+                self.open_selected_file(true, window, cx);
+            }
+            1 => {
+                // 复制文件路径
+                let path_str = item.path.to_string_lossy().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(path_str));
+                self.status_toast = Some("已复制文件路径".into());
+                cx.notify();
+            }
+            _ => {
+                cx.notify();
+            }
         }
     }
 
@@ -744,6 +799,12 @@ impl LauncherView {
     pub fn hide_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         dev_log!("Hiding main launcher panel");
         self.visible.store(false, Ordering::SeqCst);
+        // Hide the native window immediately before resetting search/UI state so
+        // the panel disappears with zero perceptible latency.
+        if let Some(hwnd) = self.hwnd {
+            hide_window(hwnd);
+        }
+
         self.mode = PanelMode::Normal;
         self.query.clear();
         self.shell_input.clear();
@@ -751,12 +812,15 @@ impl LauncherView {
         self.file_scope_dir = None;
         self.file_results.clear();
         self.file_selected_index = 0;
+        self.file_action_menu_open = false;
+        self.file_action_selected_index = 0;
         self.file_preview = None;
         self.file_preview_loading = false;
         self.file_preview_sheet = 0;
         self.expanded_recent = false;
         self.active_section = ActiveSection::Primary;
         self.selected_index = 0;
+        self.widget_action_index = 0;
         self.shell_nav_index = 0;
         self.shell_filter_query = None;
         self.session_pinned_completed_ids.clear();
@@ -765,10 +829,6 @@ impl LauncherView {
         self.status_toast = None;
         self.refresh_search();
         self.sync_window_height(window);
-
-        if let Some(hwnd) = self.hwnd {
-            hide_window(hwnd);
-        }
 
         let generation = self.hide_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let visible_flag = Arc::clone(&self.visible);
@@ -1144,13 +1204,206 @@ impl LauncherView {
         }
     }
 
+    fn navigable_widget_counts(&self) -> (usize, usize, usize) {
+        (
+            self.active_agents.len().min(6),
+            self.active_shells.len().min(2),
+            self.completed_widgets.len().min(2),
+        )
+    }
+
+    fn navigable_widget_total(&self) -> usize {
+        let (a, s, c) = self.navigable_widget_counts();
+        a + s + c
+    }
+
+    fn widget_action_count(&self, widget_idx: usize) -> usize {
+        let (a, s, c) = self.navigable_widget_counts();
+        if widget_idx < a {
+            // Agent card: 0 = 打开面板, 1 = 关闭
+            2
+        } else if widget_idx < a + s {
+            // Active shell bar: 0 = 打开终端, 1 = 自动关闭开关, 2 = 终止进程
+            3
+        } else if widget_idx < a + s + c {
+            let entry = &self.completed_widgets[widget_idx - a - s];
+            let is_expanded = self.expanded_output_id.as_deref() == Some(entry.id.as_str());
+            if is_expanded { 2 } else { 1 }
+        } else {
+            1
+        }
+    }
+
+    fn clamp_widget_selection(&mut self) {
+        if self.active_section != ActiveSection::Widgets {
+            return;
+        }
+        let total = self.navigable_widget_total();
+        if total == 0 {
+            self.active_section = ActiveSection::Primary;
+            self.selected_index = 0;
+            self.widget_action_index = 0;
+            return;
+        }
+        if self.selected_index >= total {
+            self.selected_index = total - 1;
+        }
+        let action_count = self.widget_action_count(self.selected_index).max(1);
+        if self.widget_action_index >= action_count {
+            self.widget_action_index = action_count - 1;
+        }
+    }
+
+    fn activate_selected_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clamp_widget_selection();
+        if self.active_section != ActiveSection::Widgets {
+            return;
+        }
+        let (a, s, c) = self.navigable_widget_counts();
+        let idx = self.selected_index;
+        let act = self.widget_action_index;
+
+        if idx < a {
+            let sess = self.active_agents[idx].clone();
+            match act {
+                0 => self.focus_agent_session(sess, window, cx),
+                _ => {
+                    self.dismiss_agent_session(&sess.id, window, cx);
+                    self.clamp_widget_selection();
+                }
+            }
+        } else if idx < a + s {
+            let sess = self.active_shells[idx - a].clone();
+            match act {
+                0 => self.open_terminal_for_session(Some(sess.id)),
+                1 => {
+                    let _ = self.terminal_mgr.toggle_session_auto_close(&sess.id);
+                    self.sync_shell_widgets(window, cx);
+                }
+                _ => {
+                    self.terminal_mgr.kill_session(&sess.id);
+                    self.sync_shell_widgets(window, cx);
+                    self.clamp_widget_selection();
+                }
+            }
+        } else if idx < a + s + c {
+            let entry = self.completed_widgets[idx - a - s].clone();
+            let is_expanded = self.expanded_output_id.as_deref() == Some(entry.id.as_str());
+            if is_expanded && act == 1 {
+                let text = entry
+                    .output_text
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "(无输出)".to_string());
+                self.copy_output_to_clipboard(&entry.id, text, cx);
+            } else {
+                self.toggle_inline_output(entry.id, true, window, cx);
+                self.clamp_widget_selection();
+            }
+        }
+    }
+
     fn move_selection(&mut self, dx: isize, dy: isize) {
+        if self.active_section == ActiveSection::Widgets {
+            self.clamp_widget_selection();
+            if self.active_section != ActiveSection::Widgets {
+                return;
+            }
+            let (a, s, c) = self.navigable_widget_counts();
+            let total = a + s + c;
+            let idx = self.selected_index;
+
+            if dx > 0 {
+                let action_count = self.widget_action_count(idx);
+                if self.widget_action_index + 1 < action_count {
+                    self.widget_action_index += 1;
+                } else if idx < a && idx % 2 == 0 && idx + 1 < a {
+                    // Move to right-hand sibling agent card in the same 2-column row
+                    self.selected_index = idx + 1;
+                    self.widget_action_index = 0;
+                }
+                return;
+            }
+
+            if dx < 0 {
+                if self.widget_action_index > 0 {
+                    self.widget_action_index -= 1;
+                } else if idx < a && idx % 2 == 1 {
+                    // Move to left-hand sibling agent card in the same 2-column row
+                    self.selected_index = idx - 1;
+                    self.widget_action_index =
+                        self.widget_action_count(self.selected_index).saturating_sub(1);
+                }
+                return;
+            }
+
+            if dy > 0 {
+                let next_idx = if idx < a {
+                    let next_row_start = ((idx / 2) + 1) * 2;
+                    if next_row_start < a {
+                        let preferred = next_row_start + (idx % 2);
+                        Some(preferred.min(a - 1))
+                    } else if a < total {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                } else if idx + 1 < total {
+                    Some(idx + 1)
+                } else {
+                    None
+                };
+                if let Some(next) = next_idx {
+                    self.selected_index = next;
+                    self.widget_action_index = 0;
+                }
+                return;
+            }
+
+            if dy < 0 {
+                let prev_idx = if idx < a {
+                    if idx >= 2 {
+                        Some(idx - 2)
+                    } else {
+                        None
+                    }
+                } else if idx > a {
+                    Some(idx - 1)
+                } else if a > 0 {
+                    Some(((a - 1) / 2) * 2)
+                } else {
+                    None
+                };
+
+                if let Some(prev) = prev_idx {
+                    self.selected_index = prev;
+                    self.widget_action_index = 0;
+                } else if self.visible_recommendations_len() > 0 {
+                    self.active_section = ActiveSection::Recommendations;
+                    self.selected_index = self.visible_recommendations_len() - 1;
+                    self.widget_action_index = 0;
+                } else if self.visible_primary_len() > 0 {
+                    self.active_section = ActiveSection::Primary;
+                    self.selected_index = self.visible_primary_len() - 1;
+                    self.widget_action_index = 0;
+                }
+                return;
+            }
+            return;
+        }
+
         let cols = self.config.grid_columns.max(1) as isize;
         let len = match self.active_section {
             ActiveSection::Primary => self.visible_primary_len(),
             ActiveSection::Recommendations => self.visible_recommendations_len(),
+            ActiveSection::Widgets => return,
         };
         if len == 0 {
+            if dy > 0 && self.navigable_widget_total() > 0 {
+                self.active_section = ActiveSection::Widgets;
+                self.selected_index = 0;
+                self.widget_action_index = 0;
+            }
             return;
         }
 
@@ -1165,6 +1418,10 @@ impl LauncherView {
             self.active_section = ActiveSection::Recommendations;
             self.selected_index =
                 (current % cols).min(self.visible_recommendations_len() as isize - 1) as usize;
+        } else if dy > 0 && self.navigable_widget_total() > 0 {
+            self.active_section = ActiveSection::Widgets;
+            self.selected_index = 0;
+            self.widget_action_index = 0;
         } else if dy < 0
             && self.active_section == ActiveSection::Recommendations
             && self.visible_primary_len() > 0
@@ -1177,22 +1434,45 @@ impl LauncherView {
     fn cycle_section_tab(&mut self) {
         let p_len = self.visible_primary_len();
         let r_len = self.visible_recommendations_len();
+        let w_len = self.navigable_widget_total();
 
         match self.active_section {
             ActiveSection::Primary => {
                 if r_len > 0 {
                     self.active_section = ActiveSection::Recommendations;
                     self.selected_index = 0;
+                } else if w_len > 0 {
+                    self.active_section = ActiveSection::Widgets;
+                    self.selected_index = 0;
+                    self.widget_action_index = 0;
                 } else if p_len > 0 {
                     self.selected_index = (self.selected_index + 1) % p_len;
                 }
             }
             ActiveSection::Recommendations => {
-                if p_len > 0 {
+                if w_len > 0 {
+                    self.active_section = ActiveSection::Widgets;
+                    self.selected_index = 0;
+                    self.widget_action_index = 0;
+                } else if p_len > 0 {
                     self.active_section = ActiveSection::Primary;
                     self.selected_index = 0;
                 } else if r_len > 0 {
                     self.selected_index = (self.selected_index + 1) % r_len;
+                }
+            }
+            ActiveSection::Widgets => {
+                if p_len > 0 {
+                    self.active_section = ActiveSection::Primary;
+                    self.selected_index = 0;
+                    self.widget_action_index = 0;
+                } else if r_len > 0 {
+                    self.active_section = ActiveSection::Recommendations;
+                    self.selected_index = 0;
+                    self.widget_action_index = 0;
+                } else if w_len > 0 {
+                    self.selected_index = (self.selected_index + 1) % w_len;
+                    self.widget_action_index = 0;
                 }
             }
         }
@@ -1204,6 +1484,7 @@ impl LauncherView {
             ActiveSection::Recommendations => {
                 self.search_output.recommendations.get(self.selected_index)
             }
+            ActiveSection::Widgets => None,
         }
     }
 
@@ -1217,26 +1498,42 @@ impl LauncherView {
                 shortcut_path,
             } => {
                 dev_log!("Launching app '{}' ({})", item.title, app_id);
-                match launch_app(
-                    &target_path,
-                    arguments.as_deref(),
-                    working_dir.as_deref(),
-                    shortcut_path.as_deref(),
-                ) {
-                    Ok(()) => {
-                        self.usage.record_launch(&app_id);
-                        if let Err(err) = self.usage.save(&self.usage_path) {
+                self.usage.record_launch(&app_id);
+                let usage_snapshot = self.usage.clone();
+                let usage_path = self.usage_path.clone();
+
+                // Fast path: if the app is already running with a visible window on this
+                // desktop, restore & focus it immediately (<5ms) instead of spawning a
+                // duplicate process via ShellExecuteW.
+                if try_focus_running_app(&target_path, arguments.as_deref()) {
+                    self.hide_panel(window, cx);
+                    std::thread::spawn(move || {
+                        if let Err(err) = usage_snapshot.save(&usage_path) {
                             log::warn!("Failed to persist usage store: {err}");
                         }
-                        self.hide_panel(window, cx);
-                    }
-                    Err(err) => {
-                        log::error!("Failed to launch app '{}': {err}", item.title);
-                        self.status_toast = Some(format!("启动失败: {err}"));
-                        self.sync_window_height(window);
-                        cx.notify();
-                    }
+                    });
+                    return;
                 }
+
+                // Cold launch / UWP / tray-hidden app: grant foreground rights while
+                // SuperLauncher is still active, hide immediately, and run ShellExecuteW
+                // / COM activation off the GPUI UI thread so the panel never stalls.
+                allow_any_foreground();
+                self.hide_panel(window, cx);
+                let title = item.title.clone();
+                std::thread::spawn(move || {
+                    if let Err(err) = launch_app(
+                        &target_path,
+                        arguments.as_deref(),
+                        working_dir.as_deref(),
+                        shortcut_path.as_deref(),
+                    ) {
+                        log::error!("Failed to launch app '{}': {err}", title);
+                    }
+                    if let Err(err) = usage_snapshot.save(&usage_path) {
+                        log::warn!("Failed to persist usage store: {err}");
+                    }
+                });
             }
             SearchAction::OpenFileSearch { query } => {
                 self.enter_file_search_mode(query, window, cx);
@@ -1353,6 +1650,31 @@ impl LauncherView {
 
         // 1. In-place File Search mode (Artboard 06)
         if self.mode == PanelMode::FileSearch {
+            if self.file_action_menu_open {
+                match key {
+                    "escape" | "left" => {
+                        self.close_file_action_menu(cx);
+                    }
+                    "up" => {
+                        if self.file_action_selected_index > 0 {
+                            self.file_action_selected_index -= 1;
+                            cx.notify();
+                        }
+                    }
+                    "down" => {
+                        if self.file_action_selected_index + 1 < 2 {
+                            self.file_action_selected_index += 1;
+                            cx.notify();
+                        }
+                    }
+                    "enter" => {
+                        self.execute_file_action(self.file_action_selected_index, window, cx);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
             match key {
                 "escape" => {
                     // Esc never closes preview; clears query/scope or returns directly to Normal
@@ -1407,6 +1729,8 @@ impl LauncherView {
                 "right" => {
                     if self.file_query.move_right() {
                         cx.notify();
+                    } else if !self.file_results.is_empty() {
+                        self.open_file_action_menu(cx);
                     }
                     return;
                 }
@@ -1624,7 +1948,9 @@ impl LauncherView {
                 return;
             }
             "enter" => {
-                if let Some(item) = self.selected_item().cloned() {
+                if self.active_section == ActiveSection::Widgets {
+                    self.activate_selected_widget(window, cx);
+                } else if let Some(item) = self.selected_item().cloned() {
                     self.activate_item(item, window, cx);
                 }
                 return;
@@ -2149,6 +2475,7 @@ impl LauncherView {
         );
 
         // Recent commands list (with read-only "查看输出" button)
+        let mut rendered_expanded_inline = false;
         if history.is_empty() {
             body = body.child(
                 div()
@@ -2327,17 +2654,32 @@ impl LauncherView {
                                 }),
                         ),
                 );
+
+                // Render expanded output directly beneath its corresponding history row
+                if is_expanded {
+                    rendered_expanded_inline = true;
+                    list = list.child(
+                        div()
+                            .pl(px(12.0))
+                            .py(px(2.0))
+                            .child(self.render_completed_command_card(entry, true, false, None, cx)),
+                    );
+                }
             }
             body = body.child(list);
         }
 
-        // If user clicked "查看输出" on a recent command not currently in completed_widgets,
-        // render the read-only output viewer inline right here (never spawns Shell).
-        if let Some(expanded_id) = self.expanded_output_id.as_deref() {
-            let shown_in_completed = self.completed_widgets.iter().any(|c| c.id == expanded_id);
-            if !shown_in_completed {
-                if let Some(entry) = self.terminal_mgr.history_entry(expanded_id) {
-                    body = body.child(self.render_completed_command_card(&entry, true, false, cx));
+        // Fallback: if the expanded entry is not in the visible history rows or completed_widgets,
+        // still render its read-only output viewer here.
+        if !rendered_expanded_inline {
+            if let Some(expanded_id) = self.expanded_output_id.as_deref() {
+                let shown_in_completed = self.completed_widgets.iter().any(|c| c.id == expanded_id);
+                if !shown_in_completed {
+                    if let Some(entry) = self.terminal_mgr.history_entry(expanded_id) {
+                        body = body.child(
+                            self.render_completed_command_card(&entry, true, false, None, cx),
+                        );
+                    }
                 }
             }
         }
@@ -2348,12 +2690,14 @@ impl LauncherView {
 
             let mut widget_list = div().flex().flex_col().gap(px(6.0));
             for sess in self.active_shells.iter().take(2) {
-                widget_list = widget_list.child(self.render_active_shell_bar(sess, cx));
+                widget_list = widget_list.child(self.render_active_shell_bar(sess, None, cx));
             }
             for entry in self.completed_widgets.iter().take(2) {
-                let is_expanded = self.expanded_output_id.as_deref() == Some(entry.id.as_str());
-                widget_list =
-                    widget_list.child(self.render_completed_command_card(entry, is_expanded, true, cx));
+                let is_expanded = !rendered_expanded_inline
+                    && self.expanded_output_id.as_deref() == Some(entry.id.as_str());
+                widget_list = widget_list.child(
+                    self.render_completed_command_card(entry, is_expanded, true, None, cx),
+                );
             }
             body = body.child(widget_list);
         }
@@ -2366,6 +2710,7 @@ impl LauncherView {
         entry: &ShellHistoryEntry,
         is_expanded: bool,
         pin_in_slot: bool,
+        selected_action: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let exit_code = entry.exit_code.unwrap_or(0);
@@ -2401,14 +2746,24 @@ impl LauncherView {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "(无输出)".to_string());
 
+        let is_card_selected = selected_action.is_some();
+        let toggle_btn_selected = selected_action == Some(0);
+        let copy_btn_selected = selected_action == Some(1);
+
         let mut card = div()
             .id(SharedString::from(format!("completed-card-{}", entry.id)))
             .flex()
             .flex_col()
             .rounded(px(10.0))
-            .bg(theme::card_bg())
+            .bg(if is_card_selected {
+                theme::selected_card_bg()
+            } else {
+                theme::card_bg()
+            })
             .border_1()
-            .border_color(if is_success {
+            .border_color(if is_card_selected {
+                theme::border_accent()
+            } else if is_success {
                 theme::pill_emerald_border()
             } else {
                 theme::pill_red_border()
@@ -2508,9 +2863,17 @@ impl LauncherView {
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(5.0))
-                                    .bg(theme::keycap_bg())
+                                    .bg(if copy_btn_selected {
+                                        theme::pill_blue_bg()
+                                    } else {
+                                        theme::keycap_bg()
+                                    })
                                     .border_1()
-                                    .border_color(theme::border_subtle())
+                                    .border_color(if copy_btn_selected {
+                                        theme::border_accent()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
                                     .hover(|s| {
                                         s.bg(theme::selected_bg())
                                             .text_color(theme::text_primary())
@@ -2559,13 +2922,17 @@ impl LauncherView {
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(5.0))
-                                .bg(if is_success {
+                                .bg(if toggle_btn_selected {
+                                    theme::pill_blue_bg()
+                                } else if is_success {
                                     theme::pill_emerald_bg()
                                 } else {
                                     theme::keycap_bg()
                                 })
                                 .border_1()
-                                .border_color(if is_success {
+                                .border_color(if toggle_btn_selected {
+                                    theme::border_accent()
+                                } else if is_success {
                                     theme::pill_emerald_border()
                                 } else {
                                     theme::border_subtle()
@@ -2668,8 +3035,13 @@ impl LauncherView {
     fn render_active_shell_bar(
         &self,
         sess: &SessionSummary,
+        selected_action: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_card_selected = selected_action.is_some();
+        let open_btn_selected = selected_action == Some(0);
+        let auto_btn_selected = selected_action == Some(1);
+        let kill_btn_selected = selected_action == Some(2);
         let is_waiting = sess.state == SessionState::WaitingInput;
         let dot_color = if is_waiting {
             theme::accent_amber()
@@ -2702,9 +3074,15 @@ impl LauncherView {
             .h(px(44.0))
             .px(px(12.0))
             .rounded(px(10.0))
-            .bg(theme::card_bg())
+            .bg(if is_card_selected {
+                theme::selected_card_bg()
+            } else {
+                theme::card_bg()
+            })
             .border_1()
-            .border_color(if is_waiting {
+            .border_color(if is_card_selected {
+                theme::border_accent()
+            } else if is_waiting {
                 theme::pill_amber_border()
             } else {
                 theme::border_subtle()
@@ -2791,13 +3169,17 @@ impl LauncherView {
                             .px(px(7.0))
                             .h(px(22.0))
                             .rounded(px(11.0))
-                            .bg(if auto_close {
+                            .bg(if auto_btn_selected {
+                                theme::pill_blue_bg()
+                            } else if auto_close {
                                 theme::pill_emerald_bg()
                             } else {
                                 theme::keycap_bg()
                             })
                             .border_1()
-                            .border_color(if auto_close {
+                            .border_color(if auto_btn_selected {
+                                theme::border_accent()
+                            } else if auto_close {
                                 theme::pill_emerald_border()
                             } else {
                                 theme::border_subtle()
@@ -2836,12 +3218,28 @@ impl LauncherView {
                             .justify_center()
                             .size(px(24.0))
                             .rounded(px(5.0))
-                            .bg(theme::keycap_bg())
+                            .bg(if open_btn_selected {
+                                theme::pill_blue_bg()
+                            } else {
+                                theme::keycap_bg()
+                            })
                             .border_1()
-                            .border_color(theme::border_subtle())
+                            .border_color(if open_btn_selected {
+                                theme::border_accent()
+                            } else {
+                                theme::border_subtle()
+                            })
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::selected_bg()))
-                            .child(icon(IconName::Terminal, 13.0, theme::text_secondary()))
+                            .child(icon(
+                                IconName::Terminal,
+                                13.0,
+                                if open_btn_selected {
+                                    theme::accent_blue()
+                                } else {
+                                    theme::text_secondary()
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -2859,6 +3257,12 @@ impl LauncherView {
                             .size(px(24.0))
                             .rounded(px(5.0))
                             .bg(theme::danger_hover_bg())
+                            .border_1()
+                            .border_color(if kill_btn_selected {
+                                theme::accent_red()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::danger_hover_bg()))
                             .child(icon(IconName::X, 12.5, theme::accent_red()))
@@ -3013,6 +3417,7 @@ impl LauncherView {
         &self,
         sess: &AgentSession,
         now_secs: u64,
+        selected_action: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (card_bg, hover_bg, border_color, pill_bg, accent, glyph_icon) = match sess.state {
@@ -3051,8 +3456,12 @@ impl LauncherView {
         };
 
         let is_working = sess.state == AgentState::Working;
+        let is_card_selected = selected_action.is_some();
+        let open_btn_selected = selected_action == Some(0);
+        let close_btn_selected = selected_action == Some(1);
         let subtitle = format_agent_subtitle(&sess.project, &sess.summary, sess.state);
         let sess_click = sess.clone();
+        let sess_open_btn = sess.clone();
         let close_id = sess.id.clone();
 
         div()
@@ -3067,9 +3476,13 @@ impl LauncherView {
             .px(px(12.0))
             .gap(px(10.0))
             .rounded(px(10.0))
-            .bg(card_bg)
+            .bg(if is_card_selected { hover_bg } else { card_bg })
             .border_1()
-            .border_color(border_color)
+            .border_color(if is_card_selected {
+                theme::border_accent()
+            } else {
+                border_color
+            })
             .hover(move |s| s.bg(hover_bg))
             .cursor_pointer()
             .on_mouse_down(
@@ -3158,26 +3571,76 @@ impl LauncherView {
                     .items_center()
                     .gap(px(4.0))
                     .flex_shrink_0()
-                    .child(icon(
-                        IconName::ArrowUpRight,
-                        14.0,
-                        if is_working {
-                            theme::text_muted()
-                        } else {
-                            accent
-                        },
-                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("widget-agent-open-{}", sess.id)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.0))
+                            .rounded(px(5.0))
+                            .bg(if open_btn_selected {
+                                theme::pill_blue_bg()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .border_1()
+                            .border_color(if open_btn_selected {
+                                theme::border_accent()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::selected_bg()))
+                            .child(icon(
+                                IconName::ArrowUpRight,
+                                14.0,
+                                if open_btn_selected {
+                                    theme::accent_blue()
+                                } else if is_working {
+                                    theme::text_muted()
+                                } else {
+                                    accent
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_agent_session(sess_open_btn.clone(), window, cx);
+                                }),
+                            ),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("widget-agent-close-{}", sess.id)))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(20.0))
+                            .size(px(22.0))
                             .rounded(px(5.0))
+                            .bg(if close_btn_selected {
+                                theme::danger_hover_bg()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .border_1()
+                            .border_color(if close_btn_selected {
+                                theme::accent_red()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::danger_hover_bg()))
-                            .child(icon(IconName::X, 12.0, theme::text_muted()))
+                            .child(icon(
+                                IconName::X,
+                                12.0,
+                                if close_btn_selected {
+                                    theme::accent_red()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
@@ -3202,6 +3665,11 @@ impl LauncherView {
             .pb(px(14.0))
             .pt(px(2.0));
 
+        let widgets_focused = self.active_section == ActiveSection::Widgets;
+        let sel_idx = self.selected_index;
+        let sel_act = self.widget_action_index;
+        let mut nav_idx = 0usize;
+
         // 1. Render AI Agent monitor cards at the top (1 card = full width, 2+ = 2-column grid)
         if !self.active_agents.is_empty() {
             let now_secs = unix_now_secs();
@@ -3209,7 +3677,13 @@ impl LauncherView {
             for chunk in visible_agents.chunks(2) {
                 let mut row = div().flex().flex_row().items_center().gap(px(8.0)).w_full();
                 for sess in chunk {
-                    row = row.child(self.render_agent_card(sess, now_secs, cx));
+                    let selected_action = if widgets_focused && sel_idx == nav_idx {
+                        Some(sel_act)
+                    } else {
+                        None
+                    };
+                    row = row.child(self.render_agent_card(sess, now_secs, selected_action, cx));
+                    nav_idx += 1;
                 }
                 slot = slot.child(row);
             }
@@ -3230,13 +3704,31 @@ impl LauncherView {
 
         // 3. Render active Shell status bars
         for sess in self.active_shells.iter().take(2) {
-            slot = slot.child(self.render_active_shell_bar(sess, cx));
+            let selected_action = if widgets_focused && sel_idx == nav_idx {
+                Some(sel_act)
+            } else {
+                None
+            };
+            slot = slot.child(self.render_active_shell_bar(sess, selected_action, cx));
+            nav_idx += 1;
         }
 
         // 4. Render recently completed Shell cards (5-min unread rule, expandable read-only output)
         for entry in self.completed_widgets.iter().take(2) {
             let is_expanded = self.expanded_output_id.as_deref() == Some(entry.id.as_str());
-            slot = slot.child(self.render_completed_command_card(entry, is_expanded, true, cx));
+            let selected_action = if widgets_focused && sel_idx == nav_idx {
+                Some(sel_act)
+            } else {
+                None
+            };
+            slot = slot.child(self.render_completed_command_card(
+                entry,
+                is_expanded,
+                true,
+                selected_action,
+                cx,
+            ));
+            nav_idx += 1;
         }
 
         Some(slot)
@@ -3496,6 +3988,7 @@ impl Render for LauncherView {
             let is_empty = self.file_query.is_empty();
 
             let mut body_row = div()
+                .relative()
                 .flex()
                 .flex_row()
                 .flex_1()
@@ -3519,6 +4012,17 @@ impl Render for LauncherView {
                 ));
             }
 
+            if self.file_action_menu_open {
+                if let Some(selected_item) = self.file_results.get(self.file_selected_index) {
+                    body_row = body_row.child(render_file_action_menu(
+                        selected_item,
+                        self.file_action_selected_index,
+                        self.file_preview_open,
+                        cx,
+                    ));
+                }
+            }
+
             return div()
                 .id("superlauncher-root")
                 .key_context("Launcher")
@@ -3540,7 +4044,11 @@ impl Render for LauncherView {
                     cx,
                 ))
                 .child(body_row)
-                .child(render_file_search_footer(self.file_preview_open, cx));
+                .child(render_file_search_footer(
+                    self.file_preview_open,
+                    self.status_toast.as_deref(),
+                    cx,
+                ));
         }
 
         let shell_query = self.parsed_shell_query();

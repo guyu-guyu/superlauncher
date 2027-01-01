@@ -614,4 +614,123 @@ mod tests {
         assert_eq!(normalize_global_hotkey_label("Alt (Left)"), "Alt");
         assert_eq!(normalize_global_hotkey_label("Win (Right)"), "Win");
     }
+
+    #[test]
+    fn reconciles_stuck_win_modifier_after_lock_screen_while_preserving_lifted_alt() {
+        use crate::model::VK_LWIN;
+
+        let cfg = KeymapConfig {
+            pause_in_fullscreen_games: false,
+            rules: vec![
+                KeymapRule {
+                    id: "alt-h".into(),
+                    enabled: true,
+                    from: "Alt (Left) + H".into(),
+                    to: "Left".into(),
+                    scope: RuleScope::Global,
+                    label: String::new(),
+                },
+                KeymapRule {
+                    id: "alt-j".into(),
+                    enabled: true,
+                    from: "Alt (Left) + J".into(),
+                    to: "Down".into(),
+                    scope: RuleScope::Global,
+                    label: String::new(),
+                },
+            ],
+        };
+        let table = CompiledKeymapTable::compile(&cfg);
+        let mut state = KeymapEngineState::new();
+
+        // Simulate Win + L locking the screen: LWin KEYDOWN and L KEYDOWN are seen,
+        // but both KEYUPs are swallowed by the Winlogon secure desktop.
+        assert_eq!(
+            state.process_key(VK_LWIN, false, 0, "explorer.exe", false, &table),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            state.process_key(b'L' as u16, false, 0, "explorer.exe", false, &table),
+            HookDecision::PassThrough
+        );
+
+        // After unlock, user presses Alt (Left) + H. OS reports LWin is UP and LAlt is DOWN.
+        state.reconcile_modifiers(|vk| vk == VK_LMENU);
+        assert_eq!(
+            state.process_key(VK_LMENU, false, 0, "notepad.exe", false, &table),
+            HookDecision::PassThrough
+        );
+        state.reconcile_modifiers(|vk| vk == VK_LMENU);
+        assert_eq!(
+            state.process_key(b'H' as u16, false, 0, "notepad.exe", false, &table),
+            HookDecision::SuppressAndInject(vec![
+                InjectedKey {
+                    vk: VK_DUMMY,
+                    is_key_up: false,
+                },
+                InjectedKey {
+                    vk: VK_DUMMY,
+                    is_key_up: true,
+                },
+                InjectedKey {
+                    vk: VK_LMENU,
+                    is_key_up: true,
+                },
+                InjectedKey {
+                    vk: VK_LEFT,
+                    is_key_up: false,
+                },
+            ])
+        );
+        assert_eq!(
+            state.process_key(b'H' as u16, true, 0, "notepad.exe", false, &table),
+            HookDecision::SuppressAndInject(vec![InjectedKey {
+                vk: VK_LEFT,
+                is_key_up: true,
+            }])
+        );
+
+        // While user keeps physically holding Alt (Left), OS async key state reports
+        // VK_LMENU as UP because we synthetically lifted it above. Reconciling must NOT
+        // clear lalt, so pressing J still remaps to Down!
+        state.reconcile_modifiers(|_| false);
+        assert_eq!(
+            state.process_key(b'J' as u16, false, 0, "notepad.exe", false, &table),
+            HookDecision::SuppressAndInject(vec![
+                InjectedKey {
+                    vk: VK_DUMMY,
+                    is_key_up: false,
+                },
+                InjectedKey {
+                    vk: VK_DUMMY,
+                    is_key_up: true,
+                },
+                InjectedKey {
+                    vk: VK_LMENU,
+                    is_key_up: true,
+                },
+                InjectedKey {
+                    vk: VK_DOWN,
+                    is_key_up: false,
+                },
+            ])
+        );
+        assert_eq!(
+            state.process_key(b'J' as u16, true, 0, "notepad.exe", false, &table),
+            HookDecision::SuppressAndInject(vec![InjectedKey {
+                vk: VK_DOWN,
+                is_key_up: true,
+            }])
+        );
+
+        // Releasing Alt (Left) clears both held and lifted state cleanly.
+        assert_eq!(
+            state.process_key(VK_LMENU, true, 0, "notepad.exe", false, &table),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            state.process_key(b'H' as u16, false, 0, "notepad.exe", false, &table),
+            HookDecision::PassThrough
+        );
+    }
 }

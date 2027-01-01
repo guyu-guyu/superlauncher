@@ -80,27 +80,37 @@ mod win_impl {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetThreadPriority,
         THREAD_PRIORITY_HIGHEST,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        SendInput, VIRTUAL_KEY,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
-        GetWindowRect, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WS_CAPTION, WS_THICKFRAME,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect,
+        GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, PBT_APMRESUMEAUTOMATIC,
+        PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+        WM_POWERBROADCAST, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        WS_CAPTION, WS_THICKFRAME, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+        WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
-    use windows::core::PWSTR;
+    use windows::core::{PCWSTR, PWSTR, w};
 
     use crate::engine::{
         CompiledKeymapTable, HookDecision, INJECTED_EXTRA_INFO, InjectedKey, KeymapEngineState,
     };
     use crate::model::is_extended_vk;
+
+    const SESSION_WND_CLASS: PCWSTR = w!("SuperLauncherKeymapSessionWnd");
 
     struct ForegroundCache {
         hwnd: isize,
@@ -114,6 +124,7 @@ mod win_impl {
         capture_active: Arc<AtomicBool>,
         state: KeymapEngineState,
         fg_cache: Option<ForegroundCache>,
+        hook: Option<HHOOK>,
     }
 
     thread_local! {
@@ -131,32 +142,161 @@ mod win_impl {
 
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
+            let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+                Ok(h) => h,
+                Err(err) => {
+                    log::warn!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}");
+                    thread_id_slot.store(0, Ordering::SeqCst);
+                    return;
+                }
+            };
+
             HOOK_CTX.with(|slot| {
                 *slot.borrow_mut() = Some(HookThreadContext {
                     table,
                     capture_active,
                     state: KeymapEngineState::new(),
                     fg_cache: None,
+                    hook: Some(hook),
                 });
             });
 
-            let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
-                Ok(h) => h,
-                Err(err) => {
-                    log::warn!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}");
-                    HOOK_CTX.with(|slot| *slot.borrow_mut() = None);
-                    return;
+            // Hidden top-level window to receive WM_WTSSESSION_CHANGE (lock/unlock)
+            // and WM_POWERBROADCAST (sleep/resume) on this hook thread.
+            let session_hwnd = create_session_window();
+            if let Some(hwnd) = session_hwnd {
+                if let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                    log::warn!("WTSRegisterSessionNotification failed: {err}");
                 }
-            };
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                // Message pump keeps WH_KEYBOARD_LL responsive until WM_QUIT.
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
 
-            let _ = UnhookWindowsHookEx(hook);
-            HOOK_CTX.with(|slot| *slot.borrow_mut() = None);
+            if let Some(hwnd) = session_hwnd {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+                let _ = DestroyWindow(hwnd);
+                if let Ok(hinstance) = GetModuleHandleW(None) {
+                    let _ = UnregisterClassW(SESSION_WND_CLASS, Some(hinstance.into()));
+                }
+            }
+
+            let active_hook = HOOK_CTX.with(|slot| {
+                slot.borrow_mut().take().and_then(|ctx| ctx.hook)
+            });
+            if let Some(h) = active_hook {
+                let _ = UnhookWindowsHookEx(h);
+            }
             thread_id_slot.store(0, Ordering::SeqCst);
+        }
+    }
+
+    unsafe fn create_session_window() -> Option<HWND> {
+        unsafe {
+            let hinstance = GetModuleHandleW(None).ok()?;
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(session_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: SESSION_WND_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            match CreateWindowExW(
+                Default::default(),
+                SESSION_WND_CLASS,
+                w!("SuperLauncherKeymapSessionListener"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            ) {
+                Ok(hwnd) => Some(hwnd),
+                Err(err) => {
+                    log::warn!("Failed to create keymap session listener window: {err}");
+                    None
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn session_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_WTSSESSION_CHANGE => {
+                let event = wparam.0 as u32;
+                let reset_only = matches!(
+                    event,
+                    WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT
+                );
+                let reset_and_rehook = matches!(
+                    event,
+                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+                );
+                if reset_only || reset_and_rehook {
+                    reset_state_and_maybe_rehook(reset_and_rehook, "session change");
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                let event = wparam.0 as u32;
+                if event == PBT_APMSUSPEND {
+                    reset_state_and_maybe_rehook(false, "power suspend");
+                } else if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                    reset_state_and_maybe_rehook(true, "power resume");
+                }
+                LRESULT(1)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn reset_state_and_maybe_rehook(rehook: bool, reason: &str) {
+        let old_hook = HOOK_CTX.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(ctx) = borrow.as_mut() else {
+                return None;
+            };
+            ctx.state.reset();
+            ctx.fg_cache = None;
+            if rehook { ctx.hook.take() } else { None }
+        });
+
+        if !rehook {
+            return;
+        }
+
+        unsafe {
+            if let Some(old) = old_hook {
+                let _ = UnhookWindowsHookEx(old);
+            }
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+                Ok(new_hook) => {
+                    HOOK_CTX.with(|slot| {
+                        if let Some(ctx) = slot.borrow_mut().as_mut() {
+                            ctx.hook = Some(new_hook);
+                        } else {
+                            let _ = UnhookWindowsHookEx(new_hook);
+                        }
+                    });
+                    log::info!("Re-installed WH_KEYBOARD_LL hook after {reason}");
+                }
+                Err(err) => {
+                    log::warn!("Failed to re-install WH_KEYBOARD_LL hook after {reason}: {err}");
+                }
+            }
         }
     }
 
@@ -196,6 +336,14 @@ mod win_impl {
             if ctx.capture_active.load(Ordering::SeqCst) {
                 ctx.state.reset();
                 return HookDecision::PassThrough;
+            }
+
+            // Reconcile any modifiers whose KEYUP was lost (e.g. Win+L lock screen,
+            // Ctrl+Alt+Del, UAC, or elevated window focus under UIPI).
+            if !is_key_up {
+                ctx.state.reconcile_modifiers(|mod_vk| unsafe {
+                    (GetAsyncKeyState(mod_vk as i32) as u16 & 0x8000) != 0
+                });
             }
 
             let table = ctx.table.load();
