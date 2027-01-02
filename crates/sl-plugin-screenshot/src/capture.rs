@@ -9,7 +9,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
-use image::{ColorType, ImageEncoder, ImageFormat, codecs::png::PngEncoder};
+use image::{
+    ColorType, ImageEncoder, ImageFormat,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
+};
+
+use crate::config::ExportFormat;
 
 /// Axis-aligned integer rectangle in screen or virtual-frame local coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -172,6 +177,164 @@ pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8
         .write_image(rgba, width, height, ColorType::Rgba8.into())
         .context("failed to encode PNG")?;
     Ok(out)
+}
+
+/// Encode RGBA8 pixels into the requested [`ExportFormat`] (`Png`, `Jpg`, or `Webp`).
+pub fn encode_rgba_to_format(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: ExportFormat,
+) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| anyhow!("image dimensions overflow"))?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(anyhow!("invalid RGBA buffer for {width}x{height}"));
+    }
+
+    match format {
+        ExportFormat::Png => encode_rgba_to_png(rgba, width, height),
+        ExportFormat::Jpg => {
+            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+            for px in rgba.chunks_exact(4) {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let mut out = Vec::new();
+            let encoder = JpegEncoder::new_with_quality(&mut out, 92);
+            encoder
+                .write_image(&rgb, width, height, ColorType::Rgb8.into())
+                .context("failed to encode JPEG")?;
+            Ok(out)
+        }
+        ExportFormat::Webp => {
+            let mut out = Vec::new();
+            let encoder = WebPEncoder::new_lossless(&mut out);
+            encoder
+                .write_image(rgba, width, height, ColorType::Rgba8.into())
+                .context("failed to encode WebP")?;
+            Ok(out)
+        }
+    }
+}
+
+/// Expand a filename template (without extension) using local time on Windows
+/// (or UTC fallback on non-Windows) and sanitize illegal filename characters.
+///
+/// Supported placeholders:
+/// `{YYYYMMDD}`, `{HHmmss}`, `{YYYY}`, `{MM}`, `{DD}`, `{W}`, `{H}`, `{timestamp}`.
+pub fn format_filename_template(template: &str, width: u32, height: u32) -> String {
+    let (year, month, day, hour, minute, second) = current_date_time_parts();
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let effective_template = if template.trim().is_empty() {
+        "SuperLauncher_{YYYYMMDD}_{HHmmss}"
+    } else {
+        template.trim()
+    };
+
+    let yyyymmdd = format!("{year:04}{month:02}{day:02}");
+    let hhmmss = format!("{hour:02}{minute:02}{second:02}");
+    let yyyy = format!("{year:04}");
+    let mm = format!("{month:02}");
+    let dd = format!("{day:02}");
+    let w_str = width.to_string();
+    let h_str = height.to_string();
+    let ts_str = timestamp_ms.to_string();
+
+    let expanded = effective_template
+        .replace("{YYYYMMDD}", &yyyymmdd)
+        .replace("{HHmmss}", &hhmmss)
+        .replace("{YYYY}", &yyyy)
+        .replace("{MM}", &mm)
+        .replace("{DD}", &dd)
+        .replace("{W}", &w_str)
+        .replace("{H}", &h_str)
+        .replace("{timestamp}", &ts_str);
+
+    let sanitized: String = expanded
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            other => other,
+        })
+        .collect();
+
+    let trimmed = sanitized.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        format!("SuperLauncher_{timestamp_ms}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn current_date_time_parts() -> (u16, u16, u16, u16, u16, u16) {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTimeWin {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+
+        let mut st = SystemTimeWin::default();
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        (
+            st.w_year,
+            st.w_month,
+            st.w_day,
+            st.w_hour,
+            st.w_minute,
+            st.w_second,
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let hour = (rem / 3600) as u16;
+        let minute = ((rem % 3600) / 60) as u16;
+        let second = (rem % 60) as u16;
+
+        // Howard Hinnant civil-from-days algorithm (UTC)
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = (y + if m <= 2 { 1 } else { 0 }) as u16;
+        (year, m as u16, d as u16, hour, minute, second)
+    }
 }
 
 /// Decode PNG bytes into `(width, height, rgba8_pixels)`.
@@ -388,6 +551,63 @@ pub fn save_rgba_png_to_dir(rgba: &[u8], width: u32, height: u32, dir: &Path) ->
     Ok(path)
 }
 
+/// Save an RGBA8 image inside `dir` using the given [`ExportFormat`] and filename `template`.
+pub fn save_rgba_with_options(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    dir: &Path,
+    format: ExportFormat,
+    template: &str,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create screenshot dir {}", dir.display()))?;
+    let encoded = encode_rgba_to_format(rgba, width, height, format)?;
+    let stem = format_filename_template(template, width, height);
+    let ext = format.extension();
+
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    if path.exists() {
+        for idx in 1..1000u32 {
+            let candidate = dir.join(format!("{stem}_{idx}.{ext}"));
+            if !candidate.exists() {
+                path = candidate;
+                break;
+            }
+        }
+    }
+
+    std::fs::write(&path, &encoded)
+        .with_context(|| format!("failed to write screenshot {}", path.display()))?;
+    Ok(path)
+}
+
+/// Capture the bounding rectangle of the currently focused foreground window in
+/// virtual-screen local coordinates (relative to `SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`).
+pub fn capture_focused_window_rect() -> Result<ScreenRect> {
+    #[cfg(target_os = "windows")]
+    {
+        win_capture::focused_window_rect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(anyhow!("focused window capture is only supported on Windows"))
+    }
+}
+
+/// Capture the bounding rectangle of the monitor currently containing the mouse cursor
+/// in virtual-screen local coordinates (relative to `SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`).
+pub fn capture_active_monitor_rect() -> Result<ScreenRect> {
+    #[cfg(target_os = "windows")]
+    {
+        win_capture::active_monitor_rect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(anyhow!("active monitor capture is only supported on Windows"))
+    }
+}
+
 /// Write an RGBA8 image to the Windows clipboard as both `"PNG"` and `CF_DIBV5`.
 pub fn write_image_to_clipboard(rgba: &[u8], width: u32, height: u32) -> Result<()> {
     #[cfg(target_os = "windows")]
@@ -478,11 +698,12 @@ mod win_capture {
     use std::ptr;
 
     use anyhow::{Result, anyhow};
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT, RECT};
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY,
-        SelectObject,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
@@ -492,18 +713,103 @@ mod win_capture {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
     use windows::core::w;
 
     use super::{
-        CapturedFrame, decode_png_to_rgba, dib_to_rgba, encode_rgba_to_png, rgba_to_dibv5,
+        CapturedFrame, ScreenRect, decode_png_to_rgba, dib_to_rgba, encode_rgba_to_png,
+        rgba_to_dibv5,
     };
 
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const CF_DIBV5: u32 = 17;
+
+    pub fn focused_window_rect() -> Result<ScreenRect> {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw <= 0 || vh <= 0 {
+                return Err(anyhow!("invalid virtual screen dimensions: {vw}x{vh}"));
+            }
+
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_invalid() {
+                return Err(anyhow!("no foreground window found"));
+            }
+
+            let mut rect = RECT::default();
+            let dwm_ok = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast::<c_void>(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !dwm_ok || rect.right <= rect.left || rect.bottom <= rect.top {
+                GetWindowRect(hwnd, &mut rect)
+                    .map_err(|e| anyhow!("GetWindowRect failed for foreground window: {e}"))?;
+            }
+
+            let local = ScreenRect::new(
+                rect.left - vx,
+                rect.top - vy,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            )
+            .clamp_to_bounds(vw, vh);
+
+            if local.is_empty() {
+                return Err(anyhow!("foreground window rect is empty"));
+            }
+            Ok(local)
+        }
+    }
+
+    pub fn active_monitor_rect() -> Result<ScreenRect> {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw <= 0 || vh <= 0 {
+                return Err(anyhow!("invalid virtual screen dimensions: {vw}x{vh}"));
+            }
+
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt).map_err(|e| anyhow!("GetCursorPos failed: {e}"))?;
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if hmon.is_invalid() {
+                return Err(anyhow!("MonitorFromPoint returned invalid handle"));
+            }
+
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+                return Err(anyhow!("GetMonitorInfoW failed"));
+            }
+
+            let rc = info.rcMonitor;
+            let local = ScreenRect::new(
+                rc.left - vx,
+                rc.top - vy,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+            )
+            .clamp_to_bounds(vw, vh);
+
+            if local.is_empty() {
+                return Err(anyhow!("active monitor rect is empty"));
+            }
+            Ok(local)
+        }
+    }
 
     pub fn capture_virtual_screen_gdi() -> Result<CapturedFrame> {
         unsafe {

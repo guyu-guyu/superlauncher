@@ -4,12 +4,19 @@
 //! Strictly zero `gpui` dependency. Implements [`sl_protocol::SlPlugin`] with
 //! `id = "official.screenshot"`.
 
+pub mod ai_ocr;
 pub mod annotate;
+pub mod canvas_win;
 pub mod capture;
 pub mod config;
+pub mod history;
+pub mod image_tools;
 pub mod ocr_win;
+pub mod ocr_window_win;
 pub mod overlay_win;
 pub mod pin_win;
+pub mod record_win;
+pub mod scroll_win;
 pub mod service_win;
 pub mod window_detect;
 
@@ -22,6 +29,7 @@ use sl_protocol::{
     SearchItemKind, SettingField, SettingFieldKind, SlPlugin,
 };
 
+pub use crate::ai_ocr::{AiConvertMode, run_ai_convert, run_paddle_ocr_http};
 pub use crate::annotate::{
     Annotation, AnnotationStack, AnnotationStyle, AnnotationTool, DEFAULT_ANNOTATION_COLOR,
     DEFAULT_HIGHLIGHTER_ALPHA, DualToolbarLayout, PALETTE_COLORS, StrokeSize, ToolbarLayout,
@@ -29,14 +37,30 @@ pub use crate::annotate::{
     compute_loupe_rect, compute_toolbar_layout,
 };
 pub use crate::capture::{
-    CapturedFrame, ScreenRect, decode_png_to_rgba, dib_to_rgba, encode_rgba_to_png,
-    read_image_from_clipboard, rgba_to_dibv5, save_rgba_png_to_dir, write_image_to_clipboard,
-    write_text_to_clipboard,
+    CapturedFrame, ScreenRect, capture_active_monitor_rect, capture_focused_window_rect,
+    decode_png_to_rgba, dib_to_rgba, encode_rgba_to_format, encode_rgba_to_png,
+    format_filename_template, read_image_from_clipboard, rgba_to_dibv5, save_rgba_png_to_dir,
+    save_rgba_with_options, write_image_to_clipboard, write_text_to_clipboard,
 };
-pub use crate::config::{ScreenshotConfig, default_save_dir, parse_hotkey_spec};
-pub use crate::ocr_win::recognize_rgba_offline;
-pub use crate::window_detect::{DetectedWindow, enumerate_visible_windows, hit_test_window};
+pub use crate::config::{
+    ExportFormat, OcrEngineKind, ScreenshotConfig, default_save_dir, parse_hotkey_spec,
+};
+pub use crate::history::{HistoryEntry, ScreenshotHistoryStore};
+pub use crate::image_tools::{
+    CollageLayout, CollageOptions, SplitMode, split_image_rgba, stitch_collage,
+};
+pub use crate::ocr_win::{
+    OcrLineBox, OcrScanResult, QrCodeHit, decode_qr_codes_rgba, recognize_rgba_offline,
+    recognize_rgba_structured,
+};
+pub use crate::record_win::{RecordFormat, RecordOptions};
+pub use crate::scroll_win::{ScrollStitcher, StitchOutcome};
+pub use crate::window_detect::{
+    DetectedWindow, UiElementDetector, enumerate_ui_elements_for_top_windows,
+    enumerate_visible_windows, hit_test_best_rect, hit_test_window,
+};
 
+use crate::pin_win::PinRequest;
 use crate::service_win::ScreenshotServiceHandle;
 
 /// Canonical plugin ID registered in `sl-plugin-host`.
@@ -47,6 +71,7 @@ pub const PLUGIN_ID_SCREENSHOT: &str = "official.screenshot";
 pub struct ScreenshotHandle {
     config: Arc<Mutex<ScreenshotConfig>>,
     pin_count: Arc<AtomicUsize>,
+    history: Arc<ScreenshotHistoryStore>,
     service: Arc<Mutex<Option<ScreenshotServiceHandle>>>,
 }
 
@@ -82,12 +107,147 @@ impl ScreenshotHandle {
             svc.notify_pin_clipboard();
         }
     }
+
+    pub fn trigger_repeat_last(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_repeat_last();
+        }
+    }
+
+    pub fn trigger_scroll_capture(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_scroll_capture();
+        }
+    }
+
+    pub fn trigger_edit_clipboard(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_edit_clipboard();
+        }
+    }
+
+    pub fn trigger_record_capture(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_record_capture();
+        }
+    }
+
+    pub fn trigger_global_canvas(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_global_canvas();
+        }
+    }
+
+    pub fn open_collage_tool(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_open_collage();
+        }
+    }
+
+    pub fn open_split_clipboard(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_open_split_clipboard();
+        }
+    }
+
+    pub fn open_split_history_item(&self, id: &str) {
+        match self.history.load_rgba(id) {
+            Ok((width, height, rgba)) => {
+                let cfg = self.config();
+                crate::image_tools::spawn_split_window(
+                    width,
+                    height,
+                    rgba,
+                    cfg.resolved_save_dir(),
+                    cfg.export_format,
+                );
+            }
+            Err(err) => {
+                log::warn!("Failed to load history item '{id}' for split: {err}");
+            }
+        }
+    }
+
+    pub fn trigger_focused_window(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_focused_window();
+        }
+    }
+
+    pub fn trigger_active_monitor(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_active_monitor();
+        }
+    }
+
+    pub fn trigger_delayed_capture(&self, secs: u8) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_delayed_capture(secs);
+        }
+    }
+
+    pub fn restore_last_pin(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_restore_last_pin();
+        }
+    }
+
+    pub fn disable_all_click_through(&self) {
+        if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+            svc.notify_disable_click_through();
+        }
+    }
+
+    pub fn recent_history(&self, limit: usize) -> Vec<HistoryEntry> {
+        self.history.list_recent(limit)
+    }
+
+    pub fn reedit_history_item(&self, id: &str) {
+        match self.history.load_rgba(id) {
+            Ok((width, height, rgba)) => {
+                if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+                    svc.notify_edit_image(width, height, rgba);
+                }
+            }
+            Err(err) => {
+                log::warn!("Failed to load history item '{id}' for re-edit: {err}");
+            }
+        }
+    }
+
+    pub fn pin_history_item(&self, id: &str) {
+        match self.history.load_rgba(id) {
+            Ok((width, height, rgba)) => {
+                let cfg = self.config();
+                if let Some(svc) = self.service.lock().expect("screenshot service lock").as_ref() {
+                    svc.notify_create_pin(PinRequest {
+                        width,
+                        height,
+                        rgba,
+                        screen_x: None,
+                        screen_y: None,
+                        save_dir: cfg.resolved_save_dir(),
+                        auto_copy_on_save: cfg.auto_copy_on_save,
+                    });
+                }
+            }
+            Err(err) => {
+                log::warn!("Failed to load history item '{id}' for pin: {err}");
+            }
+        }
+    }
+
+    pub fn copy_history_item(&self, id: &str) -> Result<()> {
+        let (width, height, rgba) = self.history.load_rgba(id)?;
+        write_image_to_clipboard(&rgba, width, height)
+    }
 }
 
 /// Official Snow-Shot style Screenshot & Pin plugin implementing [`SlPlugin`].
 pub struct ScreenshotPlugin {
     config: Arc<Mutex<ScreenshotConfig>>,
     pin_count: Arc<AtomicUsize>,
+    history: Arc<ScreenshotHistoryStore>,
     service: Arc<Mutex<Option<ScreenshotServiceHandle>>>,
 }
 
@@ -95,16 +255,21 @@ impl ScreenshotPlugin {
     pub fn new() -> (Self, ScreenshotHandle) {
         let config = Arc::new(Mutex::new(ScreenshotConfig::default()));
         let pin_count = Arc::new(AtomicUsize::new(0));
+        let history = Arc::new(ScreenshotHistoryStore::new(
+            ScreenshotHistoryStore::default_dir(),
+        ));
         let service = Arc::new(Mutex::new(None));
 
         let handle = ScreenshotHandle {
             config: Arc::clone(&config),
             pin_count: Arc::clone(&pin_count),
+            history: Arc::clone(&history),
             service: Arc::clone(&service),
         };
         let plugin = Self {
             config,
             pin_count,
+            history,
             service,
         };
         (plugin, handle)
@@ -135,6 +300,11 @@ impl SlPlugin for ScreenshotPlugin {
                     keyword: Some("ocr".into()),
                     hotkey: Some("Alt+O".into()),
                     description: "选区截图并直接执行本地离线 OCR 识字".into(),
+                },
+                PluginTrigger {
+                    keyword: Some("scroll".into()),
+                    hotkey: Some("Alt+L".into()),
+                    description: "框选区域后启动滚动长截图自动拼接".into(),
                 },
             ],
         }
@@ -167,6 +337,14 @@ impl SlPlugin for ScreenshotPlugin {
                 },
             },
             SettingField {
+                key: "scroll_hotkey".into(),
+                label: "滚动长截图热键".into(),
+                description: Some("框选滚动区域后自动或手动滚轮拼接超长截图".into()),
+                kind: SettingFieldKind::Hotkey {
+                    default_value: "Alt+L".into(),
+                },
+            },
+            SettingField {
                 key: "smart_window_detect".into(),
                 label: "智能窗口选区吸附".into(),
                 description: Some("拖拽前移动鼠标自动识别并吸附桌面窗口边界，单击即选定".into()),
@@ -191,6 +369,7 @@ impl SlPlugin for ScreenshotPlugin {
             let svc = ScreenshotServiceHandle::spawn(
                 Arc::clone(&self.config),
                 Arc::clone(&self.pin_count),
+                Arc::clone(&self.history),
             )?;
             *guard = Some(svc);
         }
@@ -222,6 +401,19 @@ impl SlPlugin for ScreenshotPlugin {
                 "ocr" => svc.notify_ocr_capture(),
                 "pin" | "tietu" => svc.notify_pin_clipboard(),
                 "close_pins" => svc.notify_close_all_pins(),
+                "repeat" | "repeat_last" => svc.notify_repeat_last(),
+                "window" | "focused_window" => svc.notify_focused_window(),
+                "monitor" | "active_monitor" => svc.notify_active_monitor(),
+                "delay3" => svc.notify_delayed_capture(3),
+                "delay5" => svc.notify_delayed_capture(5),
+                "restore_pin" => svc.notify_restore_last_pin(),
+                "unghost_pins" => svc.notify_disable_click_through(),
+                "scroll" | "long" | "scroll_capture" => svc.notify_scroll_capture(),
+                "edit_clipboard" => svc.notify_edit_clipboard(),
+                "record" | "gif" | "video" => svc.notify_record_capture(),
+                "canvas" | "draw" => svc.notify_global_canvas(),
+                "collage" | "pinjie" | "pintu" => svc.notify_open_collage(),
+                "split" | "qietu" => svc.notify_open_split_clipboard(),
                 _ => svc.notify_capture(),
             }
         }
@@ -243,6 +435,39 @@ impl SlPlugin for ScreenshotPlugin {
             .iter()
             .any(|kw| kw.contains(&q) || q.contains(kw));
         let match_pin = ["贴图", "tietu", "tt", "pin"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_repeat = ["repeat", "上次", "重截", "重复上次"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_window = ["window", "窗口截图", "当前窗口"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_monitor = ["monitor", "screen", "全屏截图", "当前屏幕"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_delay = ["delay", "延时", "倒计时"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_restore = ["restore", "恢复贴图"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_scroll = ["scroll", "长截图", "滚动截图", "changjietu", "gundong", "cjt"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_edit_clipboard = ["edit", "编辑图片", "标注图片", "bianji"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_record = ["record", "录屏", "gif", "luping", "lp", "video"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_canvas = ["canvas", "画布", "涂鸦", "huabu", "draw"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_collage = ["collage", "拼图", "拼接", "pintu", "pinjie"]
+            .iter()
+            .any(|kw| kw.contains(&q) || q.contains(kw));
+        let match_split = ["split", "切图", "九宫格", "qietu", "分割"]
             .iter()
             .any(|kw| kw.contains(&q) || q.contains(kw));
 
@@ -306,6 +531,216 @@ impl SlPlugin for ScreenshotPlugin {
                 action: SearchAction::TriggerPlugin {
                     plugin_id: PLUGIN_ID_SCREENSHOT.into(),
                     query: "pin".into(),
+                },
+            });
+        }
+        if match_repeat {
+            out.push(SearchItem {
+                id: "plugin.screenshot.repeat".into(),
+                title: "重复上次选区".into(),
+                subtitle: Some(format!(
+                    "快捷键 {} · 按上一次截图区域快速重新截取",
+                    cfg.repeat_last_hotkey
+                )),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 900,
+                icon_path: None,
+                badge_text: "重".into(),
+                accent_color: 0x38BDF8,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "repeat".into(),
+                },
+            });
+        }
+        if match_window {
+            out.push(SearchItem {
+                id: "plugin.screenshot.window".into(),
+                title: "截取当前窗口".into(),
+                subtitle: Some("自动框选当前活动窗口边界进入标注/导出".into()),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 895,
+                icon_path: None,
+                badge_text: "窗".into(),
+                accent_color: 0x4F8CFF,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "window".into(),
+                },
+            });
+        }
+        if match_monitor {
+            out.push(SearchItem {
+                id: "plugin.screenshot.monitor".into(),
+                title: "截取当前显示器".into(),
+                subtitle: Some("一键框选鼠标所在整个显示器屏幕".into()),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 890,
+                icon_path: None,
+                badge_text: "屏".into(),
+                accent_color: 0x4F8CFF,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "monitor".into(),
+                },
+            });
+        }
+        if match_delay {
+            out.push(SearchItem {
+                id: "plugin.screenshot.delay3".into(),
+                title: "延时 3 秒截图".into(),
+                subtitle: Some("倒计时 3 秒后冻结画面，适合捕获右键菜单与悬停提示".into()),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 885,
+                icon_path: None,
+                badge_text: "时".into(),
+                accent_color: 0xF59E0B,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "delay3".into(),
+                },
+            });
+        }
+        if match_scroll {
+            out.push(SearchItem {
+                id: "plugin.screenshot.scroll".into(),
+                title: "滚动长截图".into(),
+                subtitle: Some(format!(
+                    "快捷键 {} · 框选区域后自动或手动滚轮拼接超长截图",
+                    cfg.scroll_hotkey
+                )),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 910,
+                icon_path: None,
+                badge_text: "长".into(),
+                accent_color: 0x38BDF8,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "scroll".into(),
+                },
+            });
+        }
+        if match_edit_clipboard {
+            out.push(SearchItem {
+                id: "plugin.screenshot.edit_clipboard".into(),
+                title: "编辑剪贴板图片".into(),
+                subtitle: Some("将剪贴板中的图片直接载入标注画板进行编辑与导出".into()),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 882,
+                icon_path: None,
+                badge_text: "编".into(),
+                accent_color: 0xF59E0B,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "edit_clipboard".into(),
+                },
+            });
+        }
+        if match_restore {
+            out.push(SearchItem {
+                id: "plugin.screenshot.restore_pin".into(),
+                title: "恢复上次关闭的贴图".into(),
+                subtitle: Some("重新打开最近关闭的桌面悬浮贴图窗口".into()),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 880,
+                icon_path: None,
+                badge_text: "复".into(),
+                accent_color: 0x22C55E,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "restore_pin".into(),
+                },
+            });
+        }
+        if match_record {
+            out.push(SearchItem {
+                id: "plugin.screenshot.record".into(),
+                title: "区域录屏 / GIF".into(),
+                subtitle: Some(format!(
+                    "快捷键 {} · 框选屏幕区域录制 GIF 或 MP4 动图",
+                    cfg.record_hotkey
+                )),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 912,
+                icon_path: None,
+                badge_text: "录".into(),
+                accent_color: 0xEF4444,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "record".into(),
+                },
+            });
+        }
+        if match_canvas {
+            out.push(SearchItem {
+                id: "plugin.screenshot.canvas".into(),
+                title: "全屏透明画布".into(),
+                subtitle: Some(format!(
+                    "快捷键 {} · 不冻结屏幕，直接在实时桌面上涂鸦标注与演示",
+                    cfg.canvas_hotkey
+                )),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 908,
+                icon_path: None,
+                badge_text: "画".into(),
+                accent_color: 0xA855F7,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "canvas".into(),
+                },
+            });
+        }
+        if match_collage {
+            out.push(SearchItem {
+                id: "plugin.screenshot.collage".into(),
+                title: "多图拼接 (Collage)".into(),
+                subtitle: Some("从截图历史或剪贴板选择多张图片纵向/横向/网格拼接导出".into()),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 888,
+                icon_path: None,
+                badge_text: "拼".into(),
+                accent_color: 0x38BDF8,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "collage".into(),
+                },
+            });
+        }
+        if match_split {
+            out.push(SearchItem {
+                id: "plugin.screenshot.split".into(),
+                title: "图片切图 (Split)".into(),
+                subtitle: Some("将剪贴板图片按九宫格或定高切片批量导出".into()),
+                kind: SearchItemKind::Plugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                },
+                score: 886,
+                icon_path: None,
+                badge_text: "切".into(),
+                accent_color: 0xF59E0B,
+                action: SearchAction::TriggerPlugin {
+                    plugin_id: PLUGIN_ID_SCREENSHOT.into(),
+                    query: "split".into(),
                 },
             });
         }
@@ -378,6 +813,9 @@ mod tests {
             y1: 20,
             color: 0xEF4444,
             thickness: 2,
+            filled: false,
+            dashed: false,
+            corner_radius: 0,
         });
         // 2. Arrow
         stack.push(Annotation::Arrow {
@@ -528,6 +966,11 @@ mod tests {
         assert!(!plugin.search("shot").is_empty());
         assert!(!plugin.search("ocr").is_empty());
         assert!(!plugin.search("贴图").is_empty());
+        assert!(!plugin.search("scroll").is_empty());
+        assert!(!plugin.search("长截图").is_empty());
+        assert!(!plugin.search("cjt").is_empty());
+        assert!(!plugin.search("edit").is_empty());
+        assert!(!plugin.search("编辑图片").is_empty());
         assert!(plugin.search("unrelated_xyz").is_empty());
     }
 
@@ -556,6 +999,8 @@ mod tests {
             y1: 45,
             color: 0xEF4444,
             thickness: 4,
+            filled: false,
+            dashed: false,
         });
 
         // 2. Translucent Highlighter horizontal stroke across y = 70 (overlapping path)
@@ -644,10 +1089,141 @@ mod tests {
             y1: 12,
             color: 0x22C55E,
             thickness: 2,
+            filled: false,
+            dashed: false,
+            corner_radius: 0,
         });
         assert!(!stack.can_redo());
         assert_eq!(stack.redo_len(), 0);
         assert!(stack.redo().is_none());
+    }
+
+    #[test]
+    fn object_editing_undo_redo_and_blur_spotlight_line_compositing() {
+        let w = 100u32;
+        let h = 80u32;
+        // High-contrast vertical stripes so Blur visibly averages neighbors and Spotlight dims outside.
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let v = if x % 2 == 0 { 240u8 } else { 20u8 };
+                base[idx] = v;
+                base[idx + 1] = v;
+                base[idx + 2] = v;
+                base[idx + 3] = 255;
+            }
+        }
+
+        let mut stack = AnnotationStack::new();
+        stack.push(Annotation::Line {
+            x0: 10,
+            y0: 10,
+            x1: 50,
+            y1: 10,
+            color: 0x22C55E,
+            thickness: 3,
+            dashed: false,
+        });
+        stack.push(Annotation::Blur {
+            x0: 10,
+            y0: 25,
+            x1: 40,
+            y1: 55,
+            radius: 4,
+        });
+        stack.push(Annotation::Spotlight {
+            x0: 55,
+            y0: 20,
+            x1: 85,
+            y1: 60,
+        });
+
+        // Composite and verify Line, Blur, and Spotlight effects
+        let mut canvas = base.clone();
+        composite_annotations_rgba(&mut canvas, w, h, stack.items(), 0, 0);
+
+        // Inside spotlight (70, 40) stays bright (close to original 240)
+        let inside_spot_idx = ((40 * w + 70) * 4) as usize;
+        assert!(canvas[inside_spot_idx] >= 220);
+
+        // Outside spotlight (2, 70) is dimmed by spotlight overlay
+        let outside_spot_idx = ((70 * w + 2) * 4) as usize;
+        assert!(canvas[outside_spot_idx] < 160);
+
+        // Blur inside (25, 40) blends adjacent 240/20 stripes into mid-tone (then dimmed by spotlight)
+        let blur_even_idx = ((40 * w + 24) * 4) as usize;
+        let blur_odd_idx = ((40 * w + 25) * 4) as usize;
+        let diff = (canvas[blur_even_idx] as i32 - canvas[blur_odd_idx] as i32).abs();
+        assert!(diff < 25, "blur should smooth adjacent stripe contrast, diff={diff}");
+
+        // Object-level selection, translate, delete, undo, redo
+        let hit = stack.select_at(30, 10);
+        assert_eq!(hit, Some(0));
+        stack.begin_mutation();
+        stack.selected_mut().unwrap().translate(5, 8);
+        assert_eq!(
+            stack.items()[0],
+            Annotation::Line {
+                x0: 15,
+                y0: 18,
+                x1: 55,
+                y1: 18,
+                color: 0x22C55E,
+                thickness: 3,
+                dashed: false,
+            }
+        );
+
+        // Delete selected item
+        assert!(stack.delete_selected());
+        assert_eq!(stack.len(), 2);
+
+        // Undo delete -> restores translated Line
+        assert!(stack.undo().is_some());
+        assert_eq!(stack.len(), 3);
+        assert_eq!(
+            stack.items()[0],
+            Annotation::Line {
+                x0: 15,
+                y0: 18,
+                x1: 55,
+                y1: 18,
+                color: 0x22C55E,
+                thickness: 3,
+                dashed: false,
+            }
+        );
+
+        // Undo translate -> restores original Line at (10, 10) -> (50, 10)
+        assert!(stack.undo().is_some());
+        assert_eq!(
+            stack.items()[0],
+            Annotation::Line {
+                x0: 10,
+                y0: 10,
+                x1: 50,
+                y1: 10,
+                color: 0x22C55E,
+                thickness: 3,
+                dashed: false,
+            }
+        );
+
+        // Redo translate -> back to (15, 18) -> (55, 18)
+        assert!(stack.redo().is_some());
+        assert_eq!(
+            stack.items()[0],
+            Annotation::Line {
+                x0: 15,
+                y0: 18,
+                x1: 55,
+                y1: 18,
+                color: 0x22C55E,
+                thickness: 3,
+                dashed: false,
+            }
+        );
     }
 
     #[test]

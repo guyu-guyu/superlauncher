@@ -23,6 +23,21 @@ pub const DEFAULT_AGENT_HOOKS_TOML: &str = r#"# SuperLauncher AI Agent Hook 注�
 #   ~                 当前用户主目录
 
 [[agents]]
+id = "antigravity"
+name = "Antigravity"
+description = "监听 Antigravity 桌面版会话启动、思考调用、工具执行与回合完成事件"
+config_path = "%USERPROFILE%\\.gemini\\config\\hooks.json"
+installer_kind = "antigravity_json_hooks"
+root_key = "superlauncher"
+
+[agents.events]
+SessionStart = "\"{{exe_path}}\" hook agent --stdin --name \"Antigravity\" --title \"Antigravity\" --state working --summary \"Antigravity 会话已启动\""
+PreInvocation = "\"{{exe_path}}\" hook agent --stdin --name \"Antigravity\" --title \"Antigravity\" --state working --summary \"Antigravity 思考与规划中\""
+PreToolUse = "\"{{exe_path}}\" hook agent --stdin --name \"Antigravity\" --title \"Antigravity\" --state working"
+PostToolUse = "\"{{exe_path}}\" hook agent --stdin --name \"Antigravity\" --title \"Antigravity\" --state working"
+Stop = "\"{{exe_path}}\" hook agent --stdin --name \"Antigravity\" --title \"Antigravity\" --state completed --summary \"Antigravity 回合已完成\""
+
+[[agents]]
 id = "claude-code"
 name = "Claude Code"
 description = "监听思考执行、工具权限审批、通知与回合结束事件"
@@ -123,6 +138,10 @@ pub enum InstallerKind {
     /// Flat JSON hooks array (`{ "hooks": { "<Event>": [ { "command": "..." } ] } }`),
     /// used by Cursor and similar JSON hook schemas.
     JsonHooks,
+    /// Antigravity Desktop `hooks.json` schema (`{ "<hook_name>": { "<Event>": [...] } }`),
+    /// where `PreToolUse`/`PostToolUse` use `{ "matcher": "*", "hooks": [...] }` and other
+    /// events use flat `{ "type": "command", "command": "..." }` objects.
+    AntigravityJsonHooks,
     /// TOML notify command array (`notify = ["<exe>", "hook", "agent", ...]`),
     /// used by Codex CLI.
     TomlNotify,
@@ -196,7 +215,15 @@ pub fn default_registry_path() -> PathBuf {
 /// if it does not yet exist.
 pub fn load_or_init_hook_registry() -> Result<(PathBuf, AgentHookRegistry)> {
     let path = default_registry_path();
-    let registry = load_or_init_hook_registry_at(&path)?;
+    let mut registry = load_or_init_hook_registry_at(&path)?;
+    // Ensure newly added built-in Antigravity entry appears even for existing agent_hooks.toml files.
+    if !registry.agents.iter().any(|a| a.id == "antigravity") {
+        if let Ok(default_reg) = toml::from_str::<AgentHookRegistry>(DEFAULT_AGENT_HOOKS_TOML) {
+            if let Some(ag) = default_reg.agents.into_iter().find(|a| a.id == "antigravity") {
+                registry.agents.insert(0, ag);
+            }
+        }
+    }
     Ok((path, registry))
 }
 
@@ -327,9 +354,9 @@ pub fn inspect_status(def: &AgentHookDef, exe_path: &Path) -> AgentHookStatus {
         false
     } else {
         match def.installer_kind {
-            InstallerKind::ClaudeJsonHooks | InstallerKind::JsonHooks => {
-                inspect_json_installed(&resolved_path, def)
-            }
+            InstallerKind::ClaudeJsonHooks
+            | InstallerKind::JsonHooks
+            | InstallerKind::AntigravityJsonHooks => inspect_json_installed(&resolved_path, def),
             InstallerKind::TomlNotify => inspect_toml_notify_installed(&resolved_path, def),
             InstallerKind::Snippet => false,
         }
@@ -349,9 +376,9 @@ pub fn inspect_status(def: &AgentHookDef, exe_path: &Path) -> AgentHookStatus {
 /// target file already exists; writes atomically via a temporary sibling file.
 pub fn install_agent_hook(def: &AgentHookDef, exe_path: &Path) -> Result<InstallOutcome> {
     match def.installer_kind {
-        InstallerKind::ClaudeJsonHooks | InstallerKind::JsonHooks => {
-            install_json_hooks(def, exe_path)
-        }
+        InstallerKind::ClaudeJsonHooks
+        | InstallerKind::JsonHooks
+        | InstallerKind::AntigravityJsonHooks => install_json_hooks(def, exe_path),
         InstallerKind::TomlNotify => install_toml_notify(def, exe_path),
         InstallerKind::Snippet => {
             bail!(
@@ -368,7 +395,9 @@ pub fn install_agent_hook(def: &AgentHookDef, exe_path: &Path) -> Result<Install
 /// backup before modifying the file.
 pub fn uninstall_agent_hook(def: &AgentHookDef) -> Result<InstallOutcome> {
     match def.installer_kind {
-        InstallerKind::ClaudeJsonHooks | InstallerKind::JsonHooks => uninstall_json_hooks(def),
+        InstallerKind::ClaudeJsonHooks
+        | InstallerKind::JsonHooks
+        | InstallerKind::AntigravityJsonHooks => uninstall_json_hooks(def),
         InstallerKind::TomlNotify => uninstall_toml_notify(def),
         InstallerKind::Snippet => {
             bail!("{} 为只读片段模板，无需自动卸载", def.name)
@@ -386,13 +415,15 @@ fn render_snippet(def: &AgentHookDef, exe_path: &Path) -> String {
     }
 
     match def.installer_kind {
-        InstallerKind::ClaudeJsonHooks | InstallerKind::JsonHooks => {
+        InstallerKind::ClaudeJsonHooks
+        | InstallerKind::JsonHooks
+        | InstallerKind::AntigravityJsonHooks => {
             let mut root = JsonMap::new();
             insert_root_defaults(&mut root, &def.root_defaults);
             let mut hooks_map = JsonMap::new();
             for (event, cmd_tpl) in &def.events {
                 let cmd = render_template(cmd_tpl, exe_path);
-                let entry = build_json_hook_entry(def.installer_kind, &cmd);
+                let entry = build_json_hook_entry(def.installer_kind, event, &cmd);
                 hooks_map.insert(event.clone(), JsonValue::Array(vec![entry]));
             }
             root.insert(def.root_key.clone(), JsonValue::Object(hooks_map));
@@ -416,7 +447,7 @@ fn render_snippet(def: &AgentHookDef, exe_path: &Path) -> String {
 // JSON hooks installer (`claude_json_hooks` / `json_hooks`)
 // ---------------------------------------------------------------------------
 
-fn build_json_hook_entry(kind: InstallerKind, command: &str) -> JsonValue {
+fn build_json_hook_entry(kind: InstallerKind, event_name: &str, command: &str) -> JsonValue {
     match kind {
         InstallerKind::ClaudeJsonHooks => serde_json::json!({
             "hooks": [
@@ -429,6 +460,24 @@ fn build_json_hook_entry(kind: InstallerKind, command: &str) -> JsonValue {
         InstallerKind::JsonHooks => serde_json::json!({
             "command": command
         }),
+        InstallerKind::AntigravityJsonHooks => {
+            if matches!(event_name, "PreToolUse" | "PostToolUse") {
+                serde_json::json!({
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": command
+                        }
+                    ]
+                })
+            } else {
+                serde_json::json!({
+                    "type": "command",
+                    "command": command
+                })
+            }
+        }
         _ => JsonValue::Null,
     }
 }
@@ -544,7 +593,7 @@ fn install_json_hooks(def: &AgentHookDef, exe_path: &Path) -> Result<InstallOutc
 
     for (event_name, cmd_tpl) in &def.events {
         let rendered_cmd = render_template(cmd_tpl, exe_path);
-        let new_entry = build_json_hook_entry(def.installer_kind, &rendered_cmd);
+        let new_entry = build_json_hook_entry(def.installer_kind, event_name, &rendered_cmd);
 
         let arr_val = hooks_obj
             .entry(event_name.clone())
@@ -898,18 +947,19 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_toml_parses_all_five_agents() {
+    fn default_registry_toml_parses_all_six_agents() {
         let dir = make_temp_dir("default-reg");
         let reg_path = dir.join("agent_hooks.toml");
 
         let reg = load_or_init_hook_registry_at(&reg_path).expect("init & parse default registry");
         assert!(reg_path.exists());
-        assert_eq!(reg.agents.len(), 5);
+        assert_eq!(reg.agents.len(), 6);
 
         let ids: Vec<&str> = reg.agents.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
+                "antigravity",
                 "claude-code",
                 "cursor",
                 "gemini-cli",
@@ -917,6 +967,50 @@ mod tests {
                 "codex-cli"
             ]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_hooks_json_install_inspect_and_uninstall_preserves_other_hooks() {
+        let dir = make_temp_dir("antigravity-hooks");
+        let cfg_path = dir.join(".gemini").join("config").join("hooks.json");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            r#"{"my-custom-hook":{"Stop":[{"type":"command","command":"echo custom"}]}}"#,
+        )
+        .unwrap();
+
+        let exe = PathBuf::from(r"E:\Projects\superlauncher\target\release\superlauncher.exe");
+        let mut reg: AgentHookRegistry =
+            toml::from_str(DEFAULT_AGENT_HOOKS_TOML).expect("parse default");
+        let ag = reg
+            .agents
+            .iter_mut()
+            .find(|a| a.id == "antigravity")
+            .expect("antigravity entry");
+        ag.config_path = cfg_path.to_string_lossy().into_owned();
+
+        assert!(!inspect_status(ag, &exe).installed);
+        install_agent_hook(ag, &exe).expect("install antigravity hooks");
+        assert!(inspect_status(ag, &exe).installed);
+
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        let parsed: JsonValue = serde_json::from_str(&raw).unwrap();
+        // Custom hook preserved
+        assert!(parsed.get("my-custom-hook").is_some());
+        // PreToolUse uses matcher + hooks wrapper; Stop uses flat handler object
+        let sl = parsed.get("superlauncher").expect("superlauncher hook");
+        assert_eq!(sl["PreToolUse"][0]["matcher"], "*");
+        assert!(sl["PreToolUse"][0]["hooks"][0]["command"].is_string());
+        assert_eq!(sl["Stop"][0]["type"], "command");
+
+        uninstall_agent_hook(ag).expect("uninstall antigravity hooks");
+        assert!(!inspect_status(ag, &exe).installed);
+        let after: JsonValue =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(after.get("my-custom-hook").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

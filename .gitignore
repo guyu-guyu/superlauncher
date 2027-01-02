@@ -17,3 +17,7 @@ docs/prototype-preview.png
 *.tmp
 .DS_Store
 Thumbs.db
+
+# Local development notes (do not commit)
+/开发记录/
+开发记录/

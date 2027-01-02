@@ -247,15 +247,21 @@ fn parse_stdin_hook_json(raw: &str) -> Result<(AgentHookPayload, Option<String>)
             .map(ToString::to_string)
     };
 
-    let event_name = get_str("hook_event_name");
+    let event_name = get_str("hook_event_name").or_else(|| get_str("hookEventName"));
 
     let id = get_str("id")
         .or_else(|| get_str("conversation_id"))
+        .or_else(|| get_str("conversationId"))
         .or_else(|| get_str("session_id"))
         .unwrap_or_default();
 
     let name = get_str("name").or_else(|| {
-        if obj.contains_key("conversation_id") || obj.contains_key("workspace_roots") {
+        if obj.contains_key("conversationId")
+            || obj.contains_key("hookEventName")
+            || obj.contains_key("workspacePaths")
+        {
+            Some("Antigravity".to_string())
+        } else if obj.contains_key("conversation_id") || obj.contains_key("workspace_roots") {
             Some("Cursor".to_string())
         } else if obj.contains_key("hook_event_name") || obj.contains_key("session_id") {
             Some("Claude Code".to_string())
@@ -266,7 +272,8 @@ fn parse_stdin_hook_json(raw: &str) -> Result<(AgentHookPayload, Option<String>)
 
     let project = get_str("project")
         .or_else(|| {
-            obj.get("workspace_roots")
+            obj.get("workspacePaths")
+                .or_else(|| obj.get("workspace_roots"))
                 .and_then(|v| v.as_array())
                 .and_then(|arr| arr.iter().find_map(|item| item.as_str()))
                 .and_then(extract_dir_name)
@@ -278,10 +285,37 @@ fn parse_stdin_hook_json(raw: &str) -> Result<(AgentHookPayload, Option<String>)
         .and_then(|s| AgentState::parse_loose(&s))
         .or(inferred_state);
 
+    let tool_call_summary = obj.get("toolCall").and_then(|tc| {
+        let tname = tc.get("name").and_then(|v| v.as_str()).map(str::trim)?;
+        if tname.is_empty() {
+            return None;
+        }
+        if tname == "run_command" {
+            if let Some(cmd) = tc
+                .get("args")
+                .and_then(|a| a.get("CommandLine"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let short: String = cmd.chars().take(48).collect();
+                return Some(format!("命令: {short}"));
+            }
+        }
+        Some(format!("调用 {tname}"))
+    });
+
     let summary = get_str("summary")
         .or_else(|| get_str("message"))
         .or_else(|| get_str("command"))
+        .or(tool_call_summary)
         .or_else(|| get_str("tool_name").map(|t| format!("执行 {t}")))
+        .or_else(|| {
+            get_str("lastUserInput").map(|s| {
+                let short: String = s.chars().take(40).collect();
+                short
+            })
+        })
         .or_else(|| get_str("title"));
 
     let pid = obj
@@ -333,21 +367,45 @@ fn infer_hook_state_and_clear(
 
     let event = obj
         .get("hook_event_name")
+        .or_else(|| obj.get("hookEventName"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let has_error = obj
+        .get("error")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let term_reason = obj
+        .get("terminationReason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
     match event {
         "beforeShellExecution" | "PermissionRequest" => (Some(AgentState::WaitingApproval), false),
         "Notification" => (Some(AgentState::WaitingInput), false),
         "postToolUseFailure" => (Some(AgentState::Error), false),
-        "stop" | "Stop" | "SubagentStop" | "AfterAgent" => (Some(AgentState::Completed), false),
+        "stop" | "Stop" | "SubagentStop" | "AfterAgent" => {
+            if has_error || term_reason.eq_ignore_ascii_case("ERROR") {
+                (Some(AgentState::Error), false)
+            } else {
+                (Some(AgentState::Completed), false)
+            }
+        }
+        "PostToolUse" | "postToolUse" => {
+            if has_error {
+                (Some(AgentState::Error), false)
+            } else {
+                (Some(AgentState::Working), false)
+            }
+        }
         "beforeSubmitPrompt"
         | "UserPromptSubmit"
         | "preToolUse"
         | "PreToolUse"
-        | "postToolUse"
-        | "PostToolUse"
         | "afterShellExecution"
-        | "BeforeAgent" => (Some(AgentState::Working), false),
+        | "BeforeAgent"
+        | "SessionStart"
+        | "PreInvocation"
+        | "PostInvocation" => (Some(AgentState::Working), false),
         "sessionEnd" | "SessionEnd" => (None, true),
         _ => (None, false),
     }
@@ -533,5 +591,52 @@ mod tests {
         assert_eq!(fallback.payload.name.as_deref(), Some("Cursor"));
         assert_eq!(fallback.payload.state, Some(AgentState::Working));
         assert_eq!(fallback.payload.pid, Some(5555));
+    }
+
+    #[test]
+    fn parses_antigravity_camel_case_stdin_events() {
+        let pre_tool = r#"{
+            "conversationId": "ag-conv-123",
+            "workspacePaths": ["E:\\Projects\\superlauncher"],
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "tool_1",
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test --workspace" }
+            }
+        }"#;
+        let parsed = parse_agent_hook_args(&s(&["--stdin"]), Some(pre_tool), Some(6666))
+            .expect("parse Antigravity PreToolUse");
+        assert_eq!(parsed.payload.id, "ag-conv-123");
+        assert_eq!(parsed.payload.name.as_deref(), Some("Antigravity"));
+        assert_eq!(parsed.payload.project.as_deref(), Some("superlauncher"));
+        assert_eq!(parsed.payload.state, Some(AgentState::Working));
+        assert_eq!(
+            parsed.payload.summary.as_deref(),
+            Some("命令: cargo test --workspace")
+        );
+        assert_eq!(
+            format_hook_stdout_response(parsed.stdin_event_name.as_deref()),
+            "{}"
+        );
+
+        let stop_ok = r#"{
+            "conversationId": "ag-conv-123",
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL"
+        }"#;
+        let parsed_stop = parse_agent_hook_args(&s(&["--stdin"]), Some(stop_ok), Some(6666))
+            .expect("parse Antigravity Stop");
+        assert_eq!(parsed_stop.payload.state, Some(AgentState::Completed));
+
+        let stop_err = r#"{
+            "conversationId": "ag-conv-123",
+            "hookEventName": "Stop",
+            "terminationReason": "ERROR",
+            "error": "tool timeout"
+        }"#;
+        let parsed_err = parse_agent_hook_args(&s(&["--stdin"]), Some(stop_err), Some(6666))
+            .expect("parse Antigravity Stop error");
+        assert_eq!(parsed_err.payload.state, Some(AgentState::Error));
     }
 }

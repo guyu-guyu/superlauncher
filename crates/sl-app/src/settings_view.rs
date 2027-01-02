@@ -39,7 +39,7 @@ use sl_plugin_ontop::{
     AlwaysOnTopConfig, AlwaysOnTopHandle, PLUGIN_ID_ONTOP, parse_hotkey_spec,
 };
 use sl_plugin_screenshot::{
-    PLUGIN_ID_SCREENSHOT, ScreenshotConfig, ScreenshotHandle,
+    ExportFormat, OcrEngineKind, PLUGIN_ID_SCREENSHOT, ScreenshotConfig, ScreenshotHandle,
     parse_hotkey_spec as parse_screenshot_hotkey_spec,
 };
 use crate::icons::{IconName, icon};
@@ -78,6 +78,7 @@ pub enum SettingsTab {
     FileIndex,
     Shell,
     AgentHooks,
+    About,
     Plugin(PluginStub),
     ExternalPluginsManager,
     ExternalPlugin(String),
@@ -90,6 +91,7 @@ impl SettingsTab {
             Self::FileIndex => "文件索引".into(),
             Self::Shell => "Shell 与终端".into(),
             Self::AgentHooks => "Agent Hook".into(),
+            Self::About => "关于".into(),
             Self::Plugin(stub) => stub.title().into(),
             Self::ExternalPluginsManager => "外部插件管理".into(),
             Self::ExternalPlugin(id) => format!("第三方插件 · {id}"),
@@ -123,6 +125,10 @@ pub enum GlobalHotkeySlot {
     ScreenshotCapture,
     ScreenshotPin,
     ScreenshotOcr,
+    ScreenshotScroll,
+    ScreenshotRepeatLast,
+    ScreenshotRecord,
+    ScreenshotCanvas,
 }
 
 impl GlobalHotkeySlot {
@@ -134,6 +140,10 @@ impl GlobalHotkeySlot {
             Self::ScreenshotCapture => "Alt+A",
             Self::ScreenshotPin => "Alt+S",
             Self::ScreenshotOcr => "Alt+O",
+            Self::ScreenshotScroll => "Alt+L",
+            Self::ScreenshotRepeatLast => "Alt+R",
+            Self::ScreenshotRecord => "Alt+V",
+            Self::ScreenshotCanvas => "Alt+D",
         }
     }
 
@@ -145,6 +155,10 @@ impl GlobalHotkeySlot {
             Self::ScreenshotCapture => "区域截图",
             Self::ScreenshotPin => "剪贴板快速贴图",
             Self::ScreenshotOcr => "截图 OCR 识字",
+            Self::ScreenshotScroll => "滚动长截图",
+            Self::ScreenshotRepeatLast => "重复上次选区",
+            Self::ScreenshotRecord => "区域录屏 / GIF",
+            Self::ScreenshotCanvas => "全屏透明画布",
         }
     }
 }
@@ -1063,6 +1077,14 @@ impl SettingsView {
                 "Agent Hook",
                 SettingsTab::AgentHooks,
                 Some(installed_any),
+                cx,
+            ))
+            .child(self.render_sidebar_item(
+                "nav-about",
+                IconName::Sparkles,
+                "关于",
+                SettingsTab::About,
+                None,
                 cx,
             ))
             .child(
@@ -2265,6 +2287,38 @@ impl SettingsView {
                                 None,
                                 false,
                                 cx,
+                            ))
+                            .child(render_hk_row(
+                                "ghk-shot-scroll",
+                                GlobalHotkeySlot::ScreenshotScroll,
+                                &shot_cfg.scroll_hotkey,
+                                None,
+                                false,
+                                cx,
+                            ))
+                            .child(render_hk_row(
+                                "ghk-shot-repeat",
+                                GlobalHotkeySlot::ScreenshotRepeatLast,
+                                &shot_cfg.repeat_last_hotkey,
+                                None,
+                                false,
+                                cx,
+                            ))
+                            .child(render_hk_row(
+                                "ghk-shot-record",
+                                GlobalHotkeySlot::ScreenshotRecord,
+                                &shot_cfg.record_hotkey,
+                                None,
+                                false,
+                                cx,
+                            ))
+                            .child(render_hk_row(
+                                "ghk-shot-canvas",
+                                GlobalHotkeySlot::ScreenshotCanvas,
+                                &shot_cfg.canvas_hotkey,
+                                None,
+                                false,
+                                cx,
                             )),
                     )
                     // 2. Prefix & General settings
@@ -2795,6 +2849,22 @@ impl SettingsView {
             ),
             (GlobalHotkeySlot::ScreenshotPin, shot_cfg.pin_hotkey.as_str()),
             (GlobalHotkeySlot::ScreenshotOcr, shot_cfg.ocr_hotkey.as_str()),
+            (
+                GlobalHotkeySlot::ScreenshotScroll,
+                shot_cfg.scroll_hotkey.as_str(),
+            ),
+            (
+                GlobalHotkeySlot::ScreenshotRepeatLast,
+                shot_cfg.repeat_last_hotkey.as_str(),
+            ),
+            (
+                GlobalHotkeySlot::ScreenshotRecord,
+                shot_cfg.record_hotkey.as_str(),
+            ),
+            (
+                GlobalHotkeySlot::ScreenshotCanvas,
+                shot_cfg.canvas_hotkey.as_str(),
+            ),
         ])
     }
 
@@ -2901,6 +2971,18 @@ impl SettingsView {
             }
             GlobalHotkeySlot::ScreenshotPin => self.handle_screenshot_set_pin_hotkey(hotkey, cx),
             GlobalHotkeySlot::ScreenshotOcr => self.handle_screenshot_set_ocr_hotkey(hotkey, cx),
+            GlobalHotkeySlot::ScreenshotScroll => {
+                self.handle_screenshot_set_scroll_hotkey(hotkey, cx)
+            }
+            GlobalHotkeySlot::ScreenshotRepeatLast => {
+                self.handle_screenshot_set_repeat_last_hotkey(hotkey, cx)
+            }
+            GlobalHotkeySlot::ScreenshotRecord => {
+                self.handle_screenshot_set_record_hotkey(hotkey, cx)
+            }
+            GlobalHotkeySlot::ScreenshotCanvas => {
+                self.handle_screenshot_set_canvas_hotkey(hotkey, cx)
+            }
         }
     }
 
@@ -6001,6 +6083,108 @@ impl SettingsView {
         self.persist_screenshot_config(cfg, &msg, cx);
     }
 
+    fn handle_screenshot_set_scroll_hotkey(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Err(err) = parse_screenshot_hotkey_spec(&trimmed) {
+                self.set_feedback(format!("滚动长截图热键无效: {err}"), true);
+                cx.notify();
+                return;
+            }
+        }
+        let mut cfg = self.screenshot_handle.config();
+        cfg.scroll_hotkey = trimmed.clone();
+        let msg = if trimmed.is_empty() {
+            "已清除滚动长截图快捷键（即时生效）".to_string()
+        } else {
+            format!("已更新滚动长截图热键为 {trimmed} 并实时生效")
+        };
+        self.persist_screenshot_config(cfg, &msg, cx);
+    }
+
+    fn handle_screenshot_set_repeat_last_hotkey(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Err(err) = parse_screenshot_hotkey_spec(&trimmed) {
+                self.set_feedback(format!("重复上次选区热键无效: {err}"), true);
+                cx.notify();
+                return;
+            }
+        }
+        let mut cfg = self.screenshot_handle.config();
+        cfg.repeat_last_hotkey = trimmed.clone();
+        let msg = if trimmed.is_empty() {
+            "已清除重复上次选区快捷键（即时生效）".to_string()
+        } else {
+            format!("已更新重复上次选区热键为 {trimmed} 并实时生效")
+        };
+        self.persist_screenshot_config(cfg, &msg, cx);
+    }
+
+    fn handle_screenshot_set_record_hotkey(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Err(err) = parse_screenshot_hotkey_spec(&trimmed) {
+                self.set_feedback(format!("区域录屏热键无效: {err}"), true);
+                cx.notify();
+                return;
+            }
+        }
+        let mut cfg = self.screenshot_handle.config();
+        cfg.record_hotkey = trimmed.clone();
+        let msg = if trimmed.is_empty() {
+            "已清除区域录屏快捷键（即时生效）".to_string()
+        } else {
+            format!("已更新区域录屏热键为 {trimmed} 并实时生效")
+        };
+        self.persist_screenshot_config(cfg, &msg, cx);
+    }
+
+    fn handle_screenshot_set_canvas_hotkey(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Err(err) = parse_screenshot_hotkey_spec(&trimmed) {
+                self.set_feedback(format!("全屏透明画布热键无效: {err}"), true);
+                cx.notify();
+                return;
+            }
+        }
+        let mut cfg = self.screenshot_handle.config();
+        cfg.canvas_hotkey = trimmed.clone();
+        let msg = if trimmed.is_empty() {
+            "已清除全屏透明画布快捷键（即时生效）".to_string()
+        } else {
+            format!("已更新全屏透明画布热键为 {trimmed} 并实时生效")
+        };
+        self.persist_screenshot_config(cfg, &msg, cx);
+    }
+
+    fn handle_screenshot_set_ocr_engine(&mut self, kind: OcrEngineKind, cx: &mut Context<Self>) {
+        let mut cfg = self.screenshot_handle.config();
+        if cfg.ocr_engine == kind {
+            return;
+        }
+        cfg.ocr_engine = kind;
+        let msg = format!("已切换 OCR 识别引擎为 {}", kind.label());
+        self.persist_screenshot_config(cfg, &msg, cx);
+    }
+
+    fn handle_screenshot_set_export_format(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
+        let mut cfg = self.screenshot_handle.config();
+        if cfg.export_format == fmt {
+            return;
+        }
+        cfg.export_format = fmt;
+        let msg = format!("已切换截图导出格式为 {}", fmt.label());
+        self.persist_screenshot_config(cfg, &msg, cx);
+    }
+
+    fn handle_screenshot_restore_last_pin(&mut self, cx: &mut Context<Self>) {
+        self.screenshot_handle.restore_last_pin();
+        self.set_feedback("已发送恢复上次桌面贴图指令", false);
+        cx.notify();
+    }
+
     fn handle_screenshot_toggle_smart_window(&mut self, cx: &mut Context<Self>) {
         let mut cfg = self.screenshot_handle.config();
         cfg.smart_window_detect = !cfg.smart_window_detect;
@@ -6052,6 +6236,12 @@ impl SettingsView {
         let cap_conflict = conflicts.contains(&GlobalHotkeySlot::ScreenshotCapture);
         let pin_conflict = conflicts.contains(&GlobalHotkeySlot::ScreenshotPin);
         let ocr_conflict = conflicts.contains(&GlobalHotkeySlot::ScreenshotOcr);
+        let scroll_conflict = conflicts.contains(&GlobalHotkeySlot::ScreenshotScroll);
+        let repeat_conflict = conflicts.contains(&GlobalHotkeySlot::ScreenshotRepeatLast);
+        let record_conflict = conflicts.contains(&GlobalHotkeySlot::ScreenshotRecord);
+        let canvas_conflict = conflicts.contains(&GlobalHotkeySlot::ScreenshotCanvas);
+        let recent = self.screenshot_handle.recent_history(4);
+        let template_preview = format!("{}.{}", cfg.filename_template, cfg.export_format.extension());
 
         let build_presets = |id_prefix: &'static str,
                              presets: &[&'static str],
@@ -6097,7 +6287,23 @@ impl SettingsView {
                                         preset_str.clone(),
                                         cx,
                                     ),
-                                    _ => this.handle_screenshot_set_ocr_hotkey(
+                                    2 => this.handle_screenshot_set_ocr_hotkey(
+                                        preset_str.clone(),
+                                        cx,
+                                    ),
+                                    3 => this.handle_screenshot_set_scroll_hotkey(
+                                        preset_str.clone(),
+                                        cx,
+                                    ),
+                                    4 => this.handle_screenshot_set_repeat_last_hotkey(
+                                        preset_str.clone(),
+                                        cx,
+                                    ),
+                                    5 => this.handle_screenshot_set_record_hotkey(
+                                        preset_str.clone(),
+                                        cx,
+                                    ),
+                                    _ => this.handle_screenshot_set_canvas_hotkey(
                                         preset_str.clone(),
                                         cx,
                                     ),
@@ -6130,6 +6336,144 @@ impl SettingsView {
             2,
             cx,
         );
+        let scroll_presets = build_presets(
+            "shot-scroll-preset",
+            &["Alt+L", "Ctrl+Shift+L"],
+            &cfg.scroll_hotkey,
+            3,
+            cx,
+        );
+        let repeat_presets = build_presets(
+            "shot-repeat-preset",
+            &["Alt+R", "Ctrl+Shift+R"],
+            &cfg.repeat_last_hotkey,
+            4,
+            cx,
+        );
+        let record_presets = build_presets(
+            "shot-record-preset",
+            &["Alt+V", "Ctrl+Shift+V"],
+            &cfg.record_hotkey,
+            5,
+            cx,
+        );
+        let canvas_presets = build_presets(
+            "shot-canvas-preset",
+            &["Alt+D", "Ctrl+Shift+D"],
+            &cfg.canvas_hotkey,
+            6,
+            cx,
+        );
+
+        let ocr_engine_pills = {
+            let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+            for (idx, kind) in [OcrEngineKind::WindowsNative, OcrEngineKind::PaddleOcrHttp]
+                .into_iter()
+                .enumerate()
+            {
+                let active = cfg.ocr_engine == kind;
+                row = row.child(
+                    div()
+                        .id(("shot-ocr-engine", idx))
+                        .px(px(9.0))
+                        .py(px(3.5))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .when(active, |el| {
+                            el.bg(theme::pill_blue_bg())
+                                .border_color(theme::border_accent())
+                                .text_color(theme::accent_blue())
+                        })
+                        .when(!active, |el| {
+                            el.bg(theme::keycap_bg())
+                                .border_color(theme::border_subtle())
+                                .text_color(theme::text_secondary())
+                                .hover(|s| {
+                                    s.bg(theme::hover_bg()).text_color(theme::text_primary())
+                                })
+                        })
+                        .child(kind.label())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.active_plugin_field = None;
+                                this.handle_screenshot_set_ocr_engine(kind, cx);
+                            }),
+                        ),
+                );
+            }
+            row
+        };
+
+        let ai_configured =
+            !cfg.ai_api_base_url.trim().is_empty() && !cfg.ai_api_key.trim().is_empty();
+        let paddle_configured = !cfg.paddle_ocr_url.trim().is_empty();
+        let ai_model_display = if cfg.ai_model.trim().is_empty() {
+            "默认模型".to_string()
+        } else {
+            cfg.ai_model.trim().to_string()
+        };
+        let ai_status_text = if ai_configured {
+            if paddle_configured {
+                format!("AI 已配置 ({ai_model_display}) · PaddleOCR HTTP 已配置")
+            } else {
+                format!("已配置 ({ai_model_display})")
+            }
+        } else if paddle_configured {
+            "AI 未配置 · PaddleOCR HTTP 已配置 · 可在 official.screenshot.toml 中填写 ai_api_base_url / ai_api_key".to_string()
+        } else {
+            "未配置 · 可在 official.screenshot.toml 中填写 ai_api_base_url / ai_api_key / paddle_ocr_url".to_string()
+        };
+
+        let format_pills = {
+            let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+            for (idx, fmt) in [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Webp]
+                .into_iter()
+                .enumerate()
+            {
+                let active = cfg.export_format == fmt;
+                row = row.child(
+                    div()
+                        .id(("shot-export-fmt", idx))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .cursor_pointer()
+                        .font_family("Consolas")
+                        .text_size(px(11.0))
+                        .when(active, |el| {
+                            el.bg(theme::pill_blue_bg())
+                                .border_color(theme::border_accent())
+                                .text_color(theme::accent_blue())
+                        })
+                        .when(!active, |el| {
+                            el.bg(theme::keycap_bg())
+                                .border_color(theme::border_subtle())
+                                .text_color(theme::text_secondary())
+                                .hover(|s| {
+                                    s.bg(theme::hover_bg()).text_color(theme::text_primary())
+                                })
+                        })
+                        .child(fmt.label())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.active_plugin_field = None;
+                                this.handle_screenshot_set_export_format(fmt, cx);
+                            }),
+                        ),
+                );
+            }
+            row
+        };
 
         div()
             .flex()
@@ -6467,6 +6811,359 @@ impl SettingsView {
                                                 },
                                             ),
                                     ),
+                            )
+                            // Scroll Capture Hotkey
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt(px(6.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("滚动长截图热键"),
+                                            )
+                                            .child(scroll_presets),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(self.render_hotkey_capture_capsule(
+                                                        "shot-scroll-hk-capsule",
+                                                        GlobalHotkeySlot::ScreenshotScroll,
+                                                        &cfg.scroll_hotkey,
+                                                        scroll_conflict,
+                                                        cx,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_muted())
+                                                            .child("点击直接按键盘录制"),
+                                                    ),
+                                            )
+                                            .when(
+                                                !cfg.scroll_hotkey.eq_ignore_ascii_case("Alt+L"),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("btn-shot-reset-scroll-hk")
+                                                            .px(px(8.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(theme::keycap_bg())
+                                                            .border_1()
+                                                            .border_color(theme::border_subtle())
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(theme::hover_bg())
+                                                                    .text_color(
+                                                                        theme::text_primary(),
+                                                                    )
+                                                            })
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_secondary())
+                                                            .child("恢复默认")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.stop_key_capture();
+                                                                    this.handle_screenshot_set_scroll_hotkey(
+                                                                        "Alt+L".into(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                },
+                                            ),
+                                    ),
+                            )
+                            // Repeat Last Selection Hotkey
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt(px(6.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("重复上次选区热键"),
+                                            )
+                                            .child(repeat_presets),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(self.render_hotkey_capture_capsule(
+                                                        "shot-repeat-hk-capsule",
+                                                        GlobalHotkeySlot::ScreenshotRepeatLast,
+                                                        &cfg.repeat_last_hotkey,
+                                                        repeat_conflict,
+                                                        cx,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_muted())
+                                                            .child("点击直接按键盘录制"),
+                                                    ),
+                                            )
+                                            .when(
+                                                !cfg.repeat_last_hotkey
+                                                    .eq_ignore_ascii_case("Alt+R"),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("btn-shot-reset-repeat-hk")
+                                                            .px(px(8.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(theme::keycap_bg())
+                                                            .border_1()
+                                                            .border_color(theme::border_subtle())
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(theme::hover_bg())
+                                                                    .text_color(
+                                                                        theme::text_primary(),
+                                                                    )
+                                                            })
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_secondary())
+                                                            .child("恢复默认")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.stop_key_capture();
+                                                                    this.handle_screenshot_set_repeat_last_hotkey(
+                                                                        "Alt+R".into(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                },
+                                            ),
+                                    ),
+                            )
+                            // Region Record / GIF Hotkey
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt(px(6.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("区域录屏 / GIF 热键"),
+                                            )
+                                            .child(record_presets),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(self.render_hotkey_capture_capsule(
+                                                        "shot-record-hk-capsule",
+                                                        GlobalHotkeySlot::ScreenshotRecord,
+                                                        &cfg.record_hotkey,
+                                                        record_conflict,
+                                                        cx,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_muted())
+                                                            .child("点击直接按键盘录制"),
+                                                    ),
+                                            )
+                                            .when(
+                                                !cfg.record_hotkey.eq_ignore_ascii_case("Alt+V"),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("btn-shot-reset-record-hk")
+                                                            .px(px(8.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(theme::keycap_bg())
+                                                            .border_1()
+                                                            .border_color(theme::border_subtle())
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(theme::hover_bg())
+                                                                    .text_color(
+                                                                        theme::text_primary(),
+                                                                    )
+                                                            })
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_secondary())
+                                                            .child("恢复默认")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.stop_key_capture();
+                                                                    this.handle_screenshot_set_record_hotkey(
+                                                                        "Alt+V".into(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                },
+                                            ),
+                                    ),
+                            )
+                            // Fullscreen Transparent Canvas Hotkey
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt(px(6.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("全屏透明画布热键"),
+                                            )
+                                            .child(canvas_presets),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(self.render_hotkey_capture_capsule(
+                                                        "shot-canvas-hk-capsule",
+                                                        GlobalHotkeySlot::ScreenshotCanvas,
+                                                        &cfg.canvas_hotkey,
+                                                        canvas_conflict,
+                                                        cx,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_muted())
+                                                            .child("点击直接按键盘录制"),
+                                                    ),
+                                            )
+                                            .when(
+                                                !cfg.canvas_hotkey.eq_ignore_ascii_case("Alt+D"),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("btn-shot-reset-canvas-hk")
+                                                            .px(px(8.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(theme::keycap_bg())
+                                                            .border_1()
+                                                            .border_color(theme::border_subtle())
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(theme::hover_bg())
+                                                                    .text_color(
+                                                                        theme::text_primary(),
+                                                                    )
+                                                            })
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::text_secondary())
+                                                            .child("恢复默认")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.stop_key_capture();
+                                                                    this.handle_screenshot_set_canvas_hotkey(
+                                                                        "Alt+D".into(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                },
+                                            ),
+                                    ),
                             ),
                     )
                     // Behavior toggles card
@@ -6496,13 +7193,13 @@ impl SettingsView {
                                                     .text_size(px(12.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme::text_primary())
-                                                    .child("智能窗口选区吸附"),
+                                                    .child("智能窗口 & UI 控件选区吸附"),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(10.5))
                                                     .text_color(theme::text_muted())
-                                                    .child("拖拽前移动鼠标自动高亮吸附桌面窗口边界，单击即选定"),
+                                                    .child("拖拽前移动鼠标自动高亮吸附桌面窗口与内部控件边界（按 Tab 切换层级），单击即选定"),
                                             ),
                                     )
                                     .child(
@@ -6559,6 +7256,317 @@ impl SettingsView {
                                                 this.handle_screenshot_toggle_auto_copy(cx);
                                             }),
                                         ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("导出格式与命名模板"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_family("Consolas")
+                                                    .text_color(theme::text_muted())
+                                                    .truncate()
+                                                    .child(SharedString::from(template_preview)),
+                                            ),
+                                    )
+                                    .child(format_pills),
+                            ),
+                    )
+                    // OCR Engine & Extended Image Tools card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme::card_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_muted())
+                                    .child("OCR 引擎与扩展工具"),
+                            )
+                            // Row 1: OCR Engine selector
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("OCR 识别引擎"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::text_muted())
+                                                    .child("Windows 离线零依赖，或切换本地 PaddleOCR HTTP 接口"),
+                                            ),
+                                    )
+                                    .child(ocr_engine_pills),
+                            )
+                            // Row 2: Extended Image Tools quick launch
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("扩展图像工具"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::text_muted())
+                                                    .child("随时启动录屏、全屏涂鸦讲解、多图拼接或切图工具"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id("btn-shot-tool-record")
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme::keycap_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::hover_bg())
+                                                            .border_color(theme::border_accent())
+                                                            .text_color(theme::text_primary())
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .child("区域录屏")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.screenshot_handle
+                                                                .trigger_record_capture();
+                                                            this.set_feedback(
+                                                                "已启动区域录屏 / GIF 选区",
+                                                                false,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-shot-tool-canvas")
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme::keycap_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::hover_bg())
+                                                            .border_color(theme::border_accent())
+                                                            .text_color(theme::text_primary())
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .child("全屏画布")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.screenshot_handle
+                                                                .trigger_global_canvas();
+                                                            this.set_feedback(
+                                                                "已打开全屏透明标注画布",
+                                                                false,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-shot-tool-collage")
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme::keycap_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::hover_bg())
+                                                            .border_color(theme::border_accent())
+                                                            .text_color(theme::text_primary())
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .child("多图拼接")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.screenshot_handle
+                                                                .open_collage_tool();
+                                                            this.set_feedback(
+                                                                "已打开多图拼接工具",
+                                                                false,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-shot-tool-split")
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme::keycap_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::hover_bg())
+                                                            .border_color(theme::border_accent())
+                                                            .text_color(theme::text_primary())
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .child("剪贴板切图")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.screenshot_handle
+                                                                .open_split_clipboard();
+                                                            this.set_feedback(
+                                                                "已启动剪贴板切图工具",
+                                                                false,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // Row 3: AI Vision & Translation API status readout
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("AI 视觉与翻译接口"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::text_muted())
+                                                    .truncate()
+                                                    .child(SharedString::from(ai_status_text)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .flex_shrink_0()
+                                            .when(ai_configured, |el| {
+                                                el.bg(theme::pill_emerald_bg())
+                                                    .border_color(theme::pill_emerald_border())
+                                                    .text_color(theme::accent_emerald())
+                                            })
+                                            .when(!ai_configured, |el| {
+                                                el.bg(theme::keycap_bg())
+                                                    .border_color(theme::border_subtle())
+                                                    .text_color(theme::text_muted())
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(if ai_configured {
+                                                SharedString::from(format!(
+                                                    "已配置 ({ai_model_display})"
+                                                ))
+                                            } else {
+                                                SharedString::from("未配置")
+                                            }),
                                     ),
                             ),
                     )
@@ -6709,6 +7717,41 @@ impl SettingsView {
                                             )
                                             .child(
                                                 div()
+                                                    .id("btn-shot-restore-last-pin")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme::keycap_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::hover_bg())
+                                                            .text_color(theme::text_primary())
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .child(icon(
+                                                        IconName::History,
+                                                        11.0,
+                                                        theme::text_secondary(),
+                                                    ))
+                                                    .child("恢复上次")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.handle_screenshot_restore_last_pin(
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
                                                     .id("btn-shot-close-all-pins")
                                                     .px(px(10.0))
                                                     .py(px(4.0))
@@ -6728,6 +7771,305 @@ impl SettingsView {
                                                     ),
                                             ),
                                     ),
+                            )
+                            // Recent Screenshot History
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("最近截图历史"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::text_muted())
+                                                    .child("保留最近 50 条 · 点击可再编辑、贴图或复制"),
+                                            ),
+                                    )
+                                    .when(recent.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(10.0))
+                                                .rounded(px(7.0))
+                                                .bg(theme::preview_pane_bg())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_muted())
+                                                .child("暂无截图历史，完成截图后将自动记录在这里"),
+                                        )
+                                    })
+                                    .when(!recent.is_empty(), |el| {
+                                        let mut row = div().flex().flex_row().gap(px(8.0));
+                                        for (idx, entry) in recent.iter().enumerate() {
+                                            let kind_label = match entry.kind.as_str() {
+                                                "copy" => "复制",
+                                                "save" => "保存",
+                                                "pin" => "贴图",
+                                                "ocr" => "OCR",
+                                                "region" => "截图",
+                                                other => other,
+                                            }
+                                            .to_string();
+                                            let dim_label =
+                                                format!("{}×{}", entry.width, entry.height);
+                                            let time_label =
+                                                format_screenshot_history_time(entry.created_ms);
+                                            let id_edit = entry.id.clone();
+                                            let id_pin = entry.id.clone();
+                                            let id_copy = entry.id.clone();
+
+                                            row = row.child(
+                                                div()
+                                                    .id(("shot-history-card", idx))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(6.0))
+                                                    .p(px(8.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme::preview_pane_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(4.0))
+                                                            .child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(theme::pill_blue_bg())
+                                                                    .border_1()
+                                                                    .border_color(
+                                                                        theme::pill_blue_border(),
+                                                                    )
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme::accent_blue())
+                                                                    .flex_shrink_0()
+                                                                    .child(SharedString::from(
+                                                                        kind_label,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        div()
+                                                                            .id((
+                                                                                "shot-hist-edit",
+                                                                                idx,
+                                                                            ))
+                                                                            .p(px(3.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(theme::keycap_bg())
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                theme::border_subtle(
+                                                                                ),
+                                                                            )
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(
+                                                                                    theme::hover_bg(
+                                                                                    ),
+                                                                                )
+                                                                            })
+                                                                            .child(icon(
+                                                                                IconName::Pencil,
+                                                                                10.5,
+                                                                                theme::text_secondary(
+                                                                                ),
+                                                                            ))
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    move |this,
+                                                                                          _,
+                                                                                          _,
+                                                                                          cx| {
+                                                                                        this.screenshot_handle
+                                                                                            .reedit_history_item(
+                                                                                                &id_edit,
+                                                                                            );
+                                                                                        this.set_feedback(
+                                                                                            "已打开历史截图进入再编辑",
+                                                                                            false,
+                                                                                        );
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id((
+                                                                                "shot-hist-pin",
+                                                                                idx,
+                                                                            ))
+                                                                            .p(px(3.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(theme::keycap_bg())
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                theme::border_subtle(
+                                                                                ),
+                                                                            )
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(
+                                                                                    theme::hover_bg(
+                                                                                    ),
+                                                                                )
+                                                                            })
+                                                                            .child(icon(
+                                                                                IconName::Pin,
+                                                                                10.5,
+                                                                                theme::text_secondary(
+                                                                                ),
+                                                                            ))
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    move |this,
+                                                                                          _,
+                                                                                          _,
+                                                                                          cx| {
+                                                                                        this.screenshot_handle
+                                                                                            .pin_history_item(
+                                                                                                &id_pin,
+                                                                                            );
+                                                                                        this.set_feedback(
+                                                                                            "已将历史截图贴图置顶到桌面",
+                                                                                            false,
+                                                                                        );
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id((
+                                                                                "shot-hist-copy",
+                                                                                idx,
+                                                                            ))
+                                                                            .p(px(3.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(theme::keycap_bg())
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                theme::border_subtle(
+                                                                                ),
+                                                                            )
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(
+                                                                                    theme::hover_bg(
+                                                                                    ),
+                                                                                )
+                                                                            })
+                                                                            .child(icon(
+                                                                                IconName::Copy,
+                                                                                10.5,
+                                                                                theme::text_secondary(
+                                                                                ),
+                                                                            ))
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    move |this,
+                                                                                          _,
+                                                                                          _,
+                                                                                          cx| {
+                                                                                        match this
+                                                                                            .screenshot_handle
+                                                                                            .copy_history_item(
+                                                                                                &id_copy,
+                                                                                            )
+                                                                                        {
+                                                                                            Ok(()) => {
+                                                                                                this.set_feedback(
+                                                                                                    "已复制历史截图到剪贴板",
+                                                                                                    false,
+                                                                                                )
+                                                                                            }
+                                                                                            Err(err) => {
+                                                                                                this.set_feedback(
+                                                                                                    format!(
+                                                                                                        "复制历史截图失败: {err}"
+                                                                                                    ),
+                                                                                                    true,
+                                                                                                )
+                                                                                            }
+                                                                                        }
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(4.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .font_family("Consolas")
+                                                                    .text_color(
+                                                                        theme::text_secondary(),
+                                                                    )
+                                                                    .truncate()
+                                                                    .child(SharedString::from(
+                                                                        dim_label,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(theme::text_muted())
+                                                                    .flex_shrink_0()
+                                                                    .child(SharedString::from(
+                                                                        time_label,
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            );
+                                        }
+                                        el.child(row)
+                                    }),
                             ),
                     ),
             )
@@ -7529,6 +8871,440 @@ impl SettingsView {
             )
             .into_any_element()
     }
+    fn render_about_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const REPO_URL: &str = "https://github.com/guyu-guyu/superlauncher";
+        const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+        let config_dir_display = self
+            .registry_path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "%AppData%\\SuperLauncher".into());
+        let config_dir_for_open = self.registry_path.parent().map(|p| p.to_path_buf());
+
+        let feature_tags = [
+            "极速文件秒搜 (NTFS MFT)",
+            "多终端集成 (ConPTY)",
+            "AI Agent Hook 监控",
+            "区域截图 & 标注 & 贴图",
+            "滚动长截图 & 录屏 GIF",
+            "离线 OCR & 二维码 & AI 转换",
+            "剪贴板历史",
+            "键盘改键 & 窗口置顶",
+            "WASM 外部插件沙箱",
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(10.0))
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("关于 SuperLauncher"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_muted())
+                            .child("软件版本、开源仓库与运行环境基础信息"),
+                    ),
+            )
+            // Scrollable cards
+            .child(
+                div()
+                    .id("about-settings-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(10.0))
+                    .pr(px(2.0))
+                    // Hero card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(14.0))
+                            .p(px(16.0))
+                            .rounded(px(8.0))
+                            .bg(theme::card_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(44.0))
+                                    .rounded(px(10.0))
+                                    .bg(theme::pill_blue_bg())
+                                    .border_1()
+                                    .border_color(theme::border_accent())
+                                    .child(icon(IconName::Zap, 22.0, theme::accent_blue())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(16.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child("SuperLauncher"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme::pill_blue_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_accent())
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::accent_blue())
+                                                    .child(format!("v{VERSION}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_secondary())
+                                            .child("面向 Windows 的轻量极速启动器、文件秒搜、多终端管理与效率插件平台"),
+                                    ),
+                            ),
+                    )
+                    // Metadata card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(14.0))
+                            .rounded(px(8.0))
+                            .bg(theme::card_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            // Version row
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child("软件版本"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_secondary())
+                                            .child(format!("v{VERSION} (Windows x64)")),
+                                    ),
+                            )
+                            // License row
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child("开源协议 & 技术栈"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_secondary())
+                                            .child("MIT License · Rust / GPUI / Win32"),
+                                    ),
+                            )
+                            // Repository row
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("软件仓库"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::accent_blue())
+                                                    .truncate()
+                                                    .child(REPO_URL),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id("btn-about-copy-repo")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(9.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(theme::keycap_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::hover_bg())
+                                                            .text_color(theme::text_primary())
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .child(icon(
+                                                        IconName::Copy,
+                                                        11.0,
+                                                        theme::text_secondary(),
+                                                    ))
+                                                    .child("复制")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    REPO_URL.into(),
+                                                                ),
+                                                            );
+                                                            this.set_feedback(
+                                                                "已复制软件仓库地址",
+                                                                false,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-about-open-repo")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(10.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(theme::pill_blue_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_accent())
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::accent_blue())
+                                                    .child(icon(
+                                                        IconName::ArrowUpRight,
+                                                        11.5,
+                                                        theme::accent_blue(),
+                                                    ))
+                                                    .child("打开仓库")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            match launch_app(
+                                                                std::path::Path::new(REPO_URL),
+                                                                None,
+                                                                None,
+                                                                None,
+                                                            ) {
+                                                                Ok(()) => this.set_feedback(
+                                                                    "已在浏览器中打开软件仓库",
+                                                                    false,
+                                                                ),
+                                                                Err(err) => this.set_feedback(
+                                                                    format!("打开仓库失败: {err}"),
+                                                                    true,
+                                                                ),
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // Config dir row
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("配置与数据目录"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::text_muted())
+                                                    .truncate()
+                                                    .child(SharedString::from(config_dir_display)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-about-open-cfg-dir")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme::keycap_bg())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::hover_bg())
+                                                    .text_color(theme::text_primary())
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_secondary())
+                                            .flex_shrink_0()
+                                            .child(icon(
+                                                IconName::FolderOpen,
+                                                11.5,
+                                                theme::text_secondary(),
+                                            ))
+                                            .child("打开目录")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(dir) = &config_dir_for_open {
+                                                        let _ = std::fs::create_dir_all(dir);
+                                                        match launch_app(dir, None, None, None) {
+                                                            Ok(()) => this.set_feedback(
+                                                                "已打开配置目录",
+                                                                false,
+                                                            ),
+                                                            Err(err) => this.set_feedback(
+                                                                format!("打开目录失败: {err}"),
+                                                                true,
+                                                            ),
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Built-in capabilities overview card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(14.0))
+                            .rounded(px(8.0))
+                            .bg(theme::card_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child("核心特性"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(feature_tags.into_iter().map(|tag| {
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(5.0))
+                                            .bg(theme::preview_pane_bg())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_secondary())
+                                            .child(tag)
+                                    })),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Focusable for SettingsView {
@@ -7541,6 +9317,7 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let right_content = match &self.active_tab {
             SettingsTab::AgentHooks => self.render_agent_hooks_pane(cx).into_any_element(),
+            SettingsTab::About => self.render_about_pane(cx).into_any_element(),
             SettingsTab::FileIndex => self.render_file_index_pane(cx).into_any_element(),
             SettingsTab::Shell => self.render_shell_pane(cx).into_any_element(),
             SettingsTab::General => self.render_general_pane(cx).into_any_element(),
@@ -7804,40 +9581,72 @@ fn first_modifier_vk(mods: KeyModifiers) -> Option<u16> {
     None
 }
 
+fn format_screenshot_history_time(created_ms: u64) -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let secs = now_ms.saturating_sub(created_ms) / 1000;
+    if secs < 60 {
+        "刚刚".into()
+    } else if secs < 3600 {
+        format!("{}分钟前", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}小时前", secs / 3600)
+    } else {
+        format!("{}天前", secs / 86_400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn hotkey_conflict_detection_handles_case_whitespace_sides_and_empty() {
-        // Default 6 slots have zero conflicts
-        let default_bindings = [
+        // All 10 slots with distinct hotkeys have zero conflicts
+        let unique_bindings = [
             (GlobalHotkeySlot::MainPanel, "Alt+Space"),
             (GlobalHotkeySlot::OntopToggle, "Win+Ctrl+T"),
             (GlobalHotkeySlot::ClipboardOpen, "Alt+V"),
             (GlobalHotkeySlot::ScreenshotCapture, "Alt+A"),
             (GlobalHotkeySlot::ScreenshotPin, "Alt+S"),
             (GlobalHotkeySlot::ScreenshotOcr, "Alt+O"),
+            (GlobalHotkeySlot::ScreenshotScroll, "Alt+L"),
+            (GlobalHotkeySlot::ScreenshotRepeatLast, "Alt+R"),
+            (GlobalHotkeySlot::ScreenshotRecord, "Ctrl+Shift+V"),
+            (GlobalHotkeySlot::ScreenshotCanvas, "Alt+D"),
         ];
-        assert!(detect_hotkey_conflicts(&default_bindings).is_empty());
+        assert!(detect_hotkey_conflicts(&unique_bindings).is_empty());
 
-        // Case-insensitive + modifier-order + left/right normalized collision
+        // Case-insensitive + modifier-order + left/right normalized collision (including record/canvas)
         let colliding = [
             (GlobalHotkeySlot::MainPanel, "Alt+Space"),
             (GlobalHotkeySlot::OntopToggle, "alt + space"),
             (GlobalHotkeySlot::ClipboardOpen, "Ctrl+Shift+A"),
-            (GlobalHotkeySlot::ScreenshotCapture, "Shift (Left) + Ctrl (Right) + a"),
+            (
+                GlobalHotkeySlot::ScreenshotCapture,
+                "Shift (Left) + Ctrl (Right) + a",
+            ),
             (GlobalHotkeySlot::ScreenshotPin, ""),
             (GlobalHotkeySlot::ScreenshotOcr, "   "),
+            (GlobalHotkeySlot::ScreenshotScroll, "Alt+L"),
+            (GlobalHotkeySlot::ScreenshotRepeatLast, "Alt+R"),
+            (GlobalHotkeySlot::ScreenshotRecord, "Alt+V"),
+            (GlobalHotkeySlot::ScreenshotCanvas, "alt + v"),
         ];
         let conflicts = detect_hotkey_conflicts(&colliding);
         assert!(conflicts.contains(&GlobalHotkeySlot::MainPanel));
         assert!(conflicts.contains(&GlobalHotkeySlot::OntopToggle));
         assert!(conflicts.contains(&GlobalHotkeySlot::ClipboardOpen));
         assert!(conflicts.contains(&GlobalHotkeySlot::ScreenshotCapture));
+        assert!(conflicts.contains(&GlobalHotkeySlot::ScreenshotRecord));
+        assert!(conflicts.contains(&GlobalHotkeySlot::ScreenshotCanvas));
         // Empty / unbound slots never conflict with each other
         assert!(!conflicts.contains(&GlobalHotkeySlot::ScreenshotPin));
         assert!(!conflicts.contains(&GlobalHotkeySlot::ScreenshotOcr));
-        assert_eq!(conflicts.len(), 4);
+        assert!(!conflicts.contains(&GlobalHotkeySlot::ScreenshotScroll));
+        assert!(!conflicts.contains(&GlobalHotkeySlot::ScreenshotRepeatLast));
+        assert_eq!(conflicts.len(), 6);
     }
 }

@@ -13,6 +13,53 @@ pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 pub const MOD_NOREPEAT: u32 = 0x4000;
 
+/// Supported image export formats when saving screenshots to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportFormat {
+    #[default]
+    Png,
+    Jpg,
+    Webp,
+}
+
+impl ExportFormat {
+    /// File extension (without leading dot) for this export format.
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+
+    /// Human-readable uppercase label for UI display.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpg => "JPG",
+            Self::Webp => "WebP",
+        }
+    }
+}
+
+/// OCR backend engine selection for screenshot text recognition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OcrEngineKind {
+    #[default]
+    WindowsNative,
+    PaddleOcrHttp,
+}
+
+impl OcrEngineKind {
+    /// Human-readable label for UI display.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::WindowsNative => "Windows 离线 OCR",
+            Self::PaddleOcrHttp => "PaddleOCR (HTTP)",
+        }
+    }
+}
+
 /// Persistent configuration for Snow-Shot style Screenshot & Pin plugin
 /// (`%AppData%\SuperLauncher\plugins\official.screenshot.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,12 +71,38 @@ pub struct ScreenshotConfig {
     pub pin_hotkey: String,
     /// Global hotkey to capture a region and immediately run offline OCR (default `"Alt+O"`).
     pub ocr_hotkey: String,
-    /// Directory where saved PNG screenshots are written.
+    /// Global hotkey to immediately re-capture the last selected region (default `"Alt+R"`).
+    pub repeat_last_hotkey: String,
+    /// Global hotkey to start scrolling long screenshot capture (default `"Alt+L"`).
+    pub scroll_hotkey: String,
+    /// Global hotkey to start region screen recording (default `"Alt+V"`).
+    pub record_hotkey: String,
+    /// Global hotkey to open the standalone annotation canvas (default `"Alt+D"`).
+    pub canvas_hotkey: String,
+    /// Directory where saved screenshots are written.
     pub save_dir: String,
+    /// Output image format when saving screenshots to disk (default `ExportFormat::Png`).
+    pub export_format: ExportFormat,
+    /// Filename template (without extension) for saved screenshots.
+    pub filename_template: String,
+    /// Countdown delay in seconds before capturing (`0`, `3`, or `5`; default `0`).
+    pub capture_delay_secs: u8,
     /// Automatically snap to visible desktop window boundaries while hovering before drag.
     pub smart_window_detect: bool,
     /// Also copy the image to clipboard when saving to disk.
     pub auto_copy_on_save: bool,
+    /// Active OCR engine backend (default `OcrEngineKind::WindowsNative`).
+    pub ocr_engine: OcrEngineKind,
+    /// Optional PaddleOCR HTTP endpoint URL (e.g. `"http://127.0.0.1:8866/predict/ocr_system"`).
+    pub paddle_ocr_url: String,
+    /// OpenAI-compatible Vision API base URL (e.g. `"https://api.openai.com/v1"`).
+    pub ai_api_base_url: String,
+    /// API key for the OpenAI-compatible Vision endpoint.
+    pub ai_api_key: String,
+    /// Vision model identifier (default `"gpt-4o-mini"`).
+    pub ai_model: String,
+    /// Target language for AI translation mode (default `"简体中文"`).
+    pub translate_target_lang: String,
 }
 
 impl Default for ScreenshotConfig {
@@ -38,9 +111,22 @@ impl Default for ScreenshotConfig {
             capture_hotkey: "Alt+A".into(),
             pin_hotkey: "Alt+S".into(),
             ocr_hotkey: "Alt+O".into(),
+            repeat_last_hotkey: "Alt+R".into(),
+            scroll_hotkey: "Alt+L".into(),
+            record_hotkey: "Alt+V".into(),
+            canvas_hotkey: "Alt+D".into(),
             save_dir: default_save_dir().to_string_lossy().into_owned(),
+            export_format: ExportFormat::Png,
+            filename_template: "SuperLauncher_{YYYYMMDD}_{HHmmss}".into(),
+            capture_delay_secs: 0,
             smart_window_detect: true,
             auto_copy_on_save: true,
+            ocr_engine: OcrEngineKind::WindowsNative,
+            paddle_ocr_url: String::new(),
+            ai_api_base_url: String::new(),
+            ai_api_key: String::new(),
+            ai_model: "gpt-4o-mini".into(),
+            translate_target_lang: "简体中文".into(),
         }
     }
 }
@@ -200,5 +286,47 @@ fn parse_hotkey_vk(raw: &str) -> Option<u32> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_engine_kind_and_config_backward_compatibility() {
+        assert_eq!(OcrEngineKind::default(), OcrEngineKind::WindowsNative);
+        assert_eq!(OcrEngineKind::WindowsNative.label(), "Windows 离线 OCR");
+        assert_eq!(OcrEngineKind::PaddleOcrHttp.label(), "PaddleOCR (HTTP)");
+
+        // Legacy TOML missing all newly added fields must still deserialize cleanly with defaults.
+        let legacy_toml = r#"
+            capture_hotkey = "Ctrl+Alt+A"
+            smart_window_detect = false
+        "#;
+        let table: toml::Table = toml::from_str(legacy_toml).expect("parse legacy toml");
+        let cfg = ScreenshotConfig::from_toml_table(&table);
+        assert_eq!(cfg.capture_hotkey, "Ctrl+Alt+A");
+        assert!(!cfg.smart_window_detect);
+        assert_eq!(cfg.record_hotkey, "Alt+V");
+        assert_eq!(cfg.canvas_hotkey, "Alt+D");
+        assert_eq!(cfg.ocr_engine, OcrEngineKind::WindowsNative);
+        assert_eq!(cfg.paddle_ocr_url, "");
+        assert_eq!(cfg.ai_api_base_url, "");
+        assert_eq!(cfg.ai_api_key, "");
+        assert_eq!(cfg.ai_model, "gpt-4o-mini");
+        assert_eq!(cfg.translate_target_lang, "简体中文");
+
+        // Roundtrip with updated AI/PaddleOCR fields.
+        let mut updated = cfg;
+        updated.ocr_engine = OcrEngineKind::PaddleOcrHttp;
+        updated.paddle_ocr_url = "http://127.0.0.1:8866/predict/ocr_system".into();
+        updated.ai_api_base_url = "https://api.openai.com/v1".into();
+        updated.ai_api_key = "sk-test".into();
+        updated.ai_model = "gpt-4o".into();
+        updated.translate_target_lang = "English".into();
+        let serialized = updated.to_toml_table().expect("serialize");
+        let reloaded = ScreenshotConfig::from_toml_table(&serialized);
+        assert_eq!(reloaded, updated);
     }
 }
